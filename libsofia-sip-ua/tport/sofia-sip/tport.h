@@ -222,6 +222,12 @@ TPORT_DLL int tport_tqueue(tport_t *, msg_t *, tag_type_t, tag_value_t, ...);
 /** Return number of queued messages. */
 TPORT_DLL isize_t tport_queuelen(tport_t const *self);
 
+/** returns true if tport has queued messages */
+TPORT_DLL int tport_has_queued(tport_t const *self) ;
+
+/** flush any queued messages */
+TPORT_DLL int tport_flush_queued(tport_t const *self) ;
+
 /** Send a queued message (and queue another, if required). */
 TPORT_DLL int tport_tqsend(tport_t *, msg_t *, msg_t *,
 			   tag_type_t, tag_value_t, ...);
@@ -282,6 +288,9 @@ TPORT_DLL int tport_is_verified(tport_t const *tport);
 
 /** Reload TLS certificates on all TLS primaries (including WSS). */
 TPORT_DLL int tport_reload_tls(tport_t *self, char const *cert_dir);
+
+/** Reload the certificates of all TLS and WSS primaries from their files. */
+TPORT_DLL int tport_reload_tls_files(tport_t *self);
 
 /** Return true if transport is being updated. */
 TPORT_DLL int tport_is_updating(tport_t const *self);
@@ -435,6 +444,9 @@ tport_sigcomp_lifetime(tport_t *self,
 		       unsigned lifetime_in_ms,
 		       int only_expand);
 
+#ifdef SOFIA_TPORT_DEBUG_TRACE
+TPORT_DLL void tport_debug( tport_t const *tp ) ;
+#endif
 
 SOFIA_END_DECLS
 

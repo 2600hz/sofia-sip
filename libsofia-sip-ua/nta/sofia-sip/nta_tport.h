@@ -74,6 +74,14 @@ struct sigcomp_compartment *nta_incoming_compartment(nta_incoming_t *irq);
 
 SOFIAPUBFUN tport_t *nta_outgoing_transport(nta_outgoing_t *orq);
 
+// DCH: useful for knowing remote side of the connection
+SOFIAPUBFUN const char* nta_incoming_remote_host(nta_incoming_t *);
+SOFIAPUBFUN const char* nta_incoming_remote_port(nta_incoming_t *);
+SOFIAPUBFUN const char* nta_incoming_protocol(nta_incoming_t *);
+SOFIAPUBFUN const char* nta_outgoing_remote_host(nta_outgoing_t *);
+SOFIAPUBFUN const char* nta_outgoing_remote_port(nta_outgoing_t *);
+SOFIAPUBFUN const char* nta_outgoing_protocol(nta_outgoing_t *);
+
 SOFIAPUBFUN
 struct sigcomp_compartment *
 nta_outgoing_compartment(nta_outgoing_t *orq);
@@ -93,6 +101,8 @@ SOFIAPUBFUN
 int nta_agent_bind_tport_error(nta_agent_t *agent,
 				nta_error_magic_t *magic,
 			    nta_error_tport_f *callback);
+
+SOFIAPUBFUN void incoming_retransmit_reply(nta_incoming_t *irq, tport_t *tport);
 
 SOFIA_END_DECLS
 

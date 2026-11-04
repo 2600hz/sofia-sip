@@ -80,6 +80,8 @@ static int tport_ws_init_primary_secure(tport_primary_t *pri,
 
 static int tport_ws_setsndbuf(int socket, int atleast);
 static void tport_ws_deinit_primary(tport_primary_t *pri);
+static void tport_ws_deinit_secondary(tport_t *self);
+static void tport_ws_shutdown(tport_t *self, int how);
 
 tport_vtable_t const tport_ws_vtable =
 {
@@ -93,7 +95,7 @@ tport_vtable_t const tport_ws_vtable =
   /* vtp_secondary_size      */ sizeof (tport_ws_t),
   /* vtp_init_secondary      */ tport_ws_init_secondary,
   /* tp_deinit_secondary    */ tport_ws_deinit_secondary,
-  /* vtp_shutdown            */ NULL,
+  /* vtp_shutdown            */ tport_ws_shutdown,
   /* vtp_set_events          */ NULL,
   /* vtp_wakeup              */ NULL,
   /* vtp_recv                */ tport_recv_stream_ws,
@@ -143,7 +145,7 @@ tport_vtable_t const tport_wss_vtable =
   /* vtp_secondary_size      */ sizeof (tport_ws_t),
   /* vtp_init_secondary      */ tport_ws_init_secondary,
   /* vtp_deinit_secondary    */ tport_ws_deinit_secondary,
-  /* vtp_shutdown            */ NULL,
+  /* vtp_shutdown            */ tport_ws_shutdown,
   /* vtp_set_events          */ NULL,
   /* vtp_wakeup              */ NULL,
   /* vtp_recv                */ tport_recv_stream_ws,
@@ -181,15 +183,103 @@ tport_vtable_t const tport_wss_client_vtable =
   /* vtp_secondary_timer     */ tport_ws_timer,
 };
 
+// Function to split mixed ciphers into TLS 1.2 and TLS 1.3 lists
+static void split_ciphers(const char *mixed_ciphers, char **tls12_list, char **tls13_list) {
+    // Buffers for the separated lists
+    size_t tls12_buf_size = 1024;
+    size_t tls13_buf_size = 1024;
+    *tls12_list = malloc(tls12_buf_size);
+    *tls13_list = malloc(tls13_buf_size);
+
+    if (!(*tls12_list) || !(*tls13_list)) {
+      SU_DEBUG_1(("Memory allocation (%s):\n", "failed"));
+      exit(1);
+    }
+
+    // Initialize buffers to empty strings
+    (*tls12_list)[0] = '\0';
+    (*tls13_list)[0] = '\0';
+
+    // Temporary SSL context to validate ciphers
+    SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+    if (!ctx) {
+        SU_DEBUG_1(("Failed to create (%s):\n", "SSL_CTX"));
+        exit(1);
+    }
+
+    // Tokenize the input cipher list
+    char *ciphers = strdup(mixed_ciphers);
+    char *cipher = strtok(ciphers, ":");
+
+    while (cipher) {
+        // Check if the cipher is valid for TLS 1.2
+        if (SSL_CTX_set_cipher_list(ctx, cipher)) {
+            // Add to the TLS 1.2 list
+            if (strlen(*tls12_list) + strlen(cipher) + 2 >= tls12_buf_size) {
+                tls12_buf_size *= 2;
+                *tls12_list = realloc(*tls12_list, tls12_buf_size);
+            }
+            strcat(*tls12_list, cipher);
+            strcat(*tls12_list, ":");
+        }
+
+        // Check if the cipher is valid for TLS 1.3
+        if (SSL_CTX_set_ciphersuites(ctx, cipher)) {
+            // Add to the TLS 1.3 list
+            if (strlen(*tls13_list) + strlen(cipher) + 2 >= tls13_buf_size) {
+                tls13_buf_size *= 2;
+                *tls13_list = realloc(*tls13_list, tls13_buf_size);
+            }
+            strcat(*tls13_list, cipher);
+            strcat(*tls13_list, ":");
+        }
+
+        cipher = strtok(NULL, ":");
+    }
+
+    // Remove trailing colons
+    if (strlen(*tls12_list) > 0) (*tls12_list)[strlen(*tls12_list) - 1] = '\0';
+    if (strlen(*tls13_list) > 0) (*tls13_list)[strlen(*tls13_list) - 1] = '\0';
+
+    // Cleanup
+    free(ciphers);
+    SSL_CTX_free(ctx);
+}
+static void print_tls12_cipher_list(SSL_CTX *ctx) {
+    const SSL_CIPHER *cipher;
+    STACK_OF(SSL_CIPHER) *ciphers;
+    int i;
+
+    ciphers = SSL_CTX_get_ciphers(ctx);
+    if (!ciphers) {
+        SU_DEBUG_1(("No ciphers available %s\n", ""));
+        return;
+    }
+
+    SU_DEBUG_5(("Configured TLS Ciphers (%s):\n", "wss connections"));
+    for (i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+        cipher = sk_SSL_CIPHER_value(ciphers, i);
+        SU_DEBUG_5(("  %s\n", SSL_CIPHER_get_name(cipher)));
+    }
+}
 
 static void tport_ws_deinit_primary(tport_primary_t *pri)
 {
   tport_ws_primary_t *wspri = (tport_ws_primary_t *)pri;
 
+  tport_ws_reload_finish(pri, 0);
+
   if ( wspri->ssl_ctx ) {
 	  SSL_CTX_free(wspri->ssl_ctx);
 	  wspri->ssl_ctx = NULL;
   }
+}
+
+/* More to read now? Decrypted data waiting in OpenSSL does not make the
+ * socket readable, so it would wait for the peer's next message. */
+static int tport_ws_more(tport_ws_t const *wstp)
+{
+  return wstp->ws.ssl && SSL_pending(wstp->ws.ssl) > 0 ? 2 : 1;
 }
 
 /** Receive from stream.
@@ -233,6 +323,16 @@ int tport_recv_stream_ws(tport_t *self)
 	  return 0;
   }
 
+  // DH: Check for "ping" message (CRLF)
+  if (N == 2 || N == 4) {
+    if ((data[0] == '\r' && data[1] == '\n') &&
+        (N == 2 || (data[2] == '\r' && data[3] == '\n'))) {
+      // "ping" message detected, send "pong"
+      tport_ws_send_crlf_text_frame(self);
+      return tport_ws_more(wstp);
+    }
+  }
+
   veclen = tport_recv_iovec(self, &self->tp_msg, iovec, N, 0);
   if (veclen < 0)
     return -1;
@@ -260,7 +360,7 @@ int tport_recv_stream_ws(tport_t *self)
    * flags it, and the reply path answers 413. */
   msg_recv_commit(msg, n, 0);
 
-  return 1;
+  return tport_ws_more(wstp);
 }
 
 /** Send to stream */
@@ -432,6 +532,132 @@ SSL_CTX *tport_wss_create_ssl_ctx(char const *cert_dir)
   return NULL;
 }
 
+/** Build the server context of a wss primary from its configured files. */
+static SSL_CTX *tport_ws_ssl_ctx(tport_ws_primary_t *wspri)
+{
+  SSL_CTX *ctx;
+  char *tls12_list = NULL;
+  char *tls13_list = NULL;
+
+  init_ssl();
+
+  //  OpenSSL_add_all_algorithms();   /* load & register cryptos */                                                                                       
+  //  SSL_load_error_strings();     /* load all error messages */                                                                                         
+  wspri->ssl_method = SSLv23_server_method();   /* create server instance */
+  ctx = SSL_CTX_new((SSL_METHOD *)wspri->ssl_method);         /* create context */
+
+  if (!ctx) {
+	  tls_log_errors(3, "tport_ws_init_primary_secure", 0);
+	  return NULL;
+  }
+
+  SSL_CTX_sess_set_remove_cb(ctx, NULL);
+
+ if (wspri->ws_chain) {
+	  SSL_CTX_use_certificate_chain_file(ctx, wspri->ws_chain);
+  }
+
+  /* set the local certificate from CertFile */
+  SSL_CTX_use_certificate_file(ctx, wspri->ws_cert, SSL_FILETYPE_PEM);
+  /* set the private key from KeyFile */
+  SSL_CTX_use_PrivateKey_file(ctx, wspri->ws_key, SSL_FILETYPE_PEM);
+  /* verify private key */
+  if ( !SSL_CTX_check_private_key(ctx) ) {
+	  goto fail;
+  }
+
+  /* Disable SSLv2 */
+  SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv2);
+  /* Disable SSLv3 */
+  SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv3);
+  /* Disable TLSv1 */
+  SSL_CTX_set_options(ctx, SSL_OP_NO_TLSv1);
+  /* Disable Compression CRIME (Compression Ratio Info-leak Made Easy) */
+  SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
+  
+  if (wspri->ws_ciphers) {
+    split_ciphers(wspri->ws_ciphers, &tls12_list, &tls13_list);
+    SU_DEBUG_1(("Enabling TLS 1.2 and earlier ciphers: %s\n", tls12_list));
+    SU_DEBUG_1(("Enabling TLS 1.3 ciphers:             %s\n", tls13_list));
+    if (tls12_list && strlen(tls12_list) > 0) {
+      if (!SSL_CTX_set_cipher_list(ctx, tls12_list)) {
+        tls_log_errors(3, "tport_ws_init_primary_secure - failed initializing TLS 1.2 cipher list", 0);
+        goto fail;
+      }
+    }
+    if (tls13_list && strlen(tls13_list) > 0) {
+      if (!SSL_CTX_set_ciphersuites(ctx, tls13_list)) {
+        tls_log_errors(3, "tport_ws_init_primary_secure - failed initializing TLS 1.3 cipher list", 0);
+        goto fail;
+      }
+    }
+  }
+  else {
+    if ( !SSL_CTX_set_cipher_list(ctx, "!eNULL:!aNULL:!DSS:HIGH:@STRENGTH") ) {
+        tls_log_errors(3, "tport_ws_init_primary_secure", 0);
+        goto fail;
+    }
+  }
+
+  print_tls12_cipher_list(ctx);
+
+  free(tls12_list);
+  free(tls13_list);
+  return ctx;
+
+ fail:
+  free(tls12_list);
+  free(tls13_list);
+  SSL_CTX_free(ctx);
+  return NULL;
+}
+
+/** Build a new context for a wss primary; tport_ws_reload_finish() swaps
+ * it in.
+ *
+ * @retval 1 prepared, 0 not a secure primary, -1 the old certificate stays
+ */
+int tport_ws_reload_prepare(tport_primary_t *pri)
+{
+  tport_ws_primary_t *wspri = (tport_ws_primary_t *)pri;
+
+  /* A primary set up from a certificate directory has no files of its
+   * own to read again; tport_reload_tls() reloads it from a directory */
+  if (!wspri->ws_secure || !wspri->ssl_ctx || !wspri->ws_cert || !wspri->ws_key)
+    return 0;
+
+  if (!(wspri->ws_reload_ctx = tport_ws_ssl_ctx(wspri))) {
+    SU_DEBUG_1(("%s: cannot load certificate %s with key %s, keeping the old one\n",
+		__func__, wspri->ws_cert, wspri->ws_key));
+    return -1;
+  }
+
+  return 1;
+}
+
+/** Swap in the context prepared for a wss primary, or drop it.
+ *
+ * Connections keep the old one: each holds its own reference, see ws_init().
+ */
+void tport_ws_reload_finish(tport_primary_t *pri, int commit)
+{
+  tport_ws_primary_t *wspri = (tport_ws_primary_t *)pri;
+  SSL_CTX *ctx = wspri->ws_reload_ctx;
+
+  if (!ctx)
+    return;
+
+  wspri->ws_reload_ctx = NULL;
+
+  if (commit) {
+    SSL_CTX_free(wspri->ssl_ctx);
+    wspri->ssl_ctx = ctx;
+    SU_DEBUG_3(("%s: reloaded certificate %s\n", __func__, wspri->ws_cert));
+  }
+  else
+    SSL_CTX_free(ctx);
+}
+
 static int tport_ws_init_primary_secure(tport_primary_t *pri,
 				 tp_name_t tpn[1],
 				 su_addrinfo_t *ai,
@@ -440,33 +666,94 @@ static int tport_ws_init_primary_secure(tport_primary_t *pri,
 {
   tport_ws_primary_t *wspri = (tport_ws_primary_t *)pri;
   char *homedir;
+  char const *tls_key_file = NULL ;
+  char const *tls_certificate_file = NULL ;
+  char const *tls_chain_file = NULL ;
+
+  const char *cert = NULL;
+  const char *key = NULL;
+  const char *chain = NULL;
+  char const *tls_ciphers = NULL;
+
   su_home_t autohome[SU_HOME_AUTO_SIZE(1024)];
   char const *path = NULL;
+  int ret = -1;
 
   su_home_auto(autohome, sizeof autohome);
 
   tl_gets(tags,
 	  TPTAG_CERTIFICATE_REF(path),
+    TPTAG_TLS_CERTIFICATE_KEY_FILE_REF(tls_key_file),
+    TPTAG_TLS_CERTIFICATE_FILE_REF(tls_certificate_file),
+    TPTAG_TLS_CERTIFICATE_CHAIN_FILE_REF(tls_chain_file),
+    TPTAG_TLS_CIPHERS_REF(tls_ciphers),
 	  TAG_END());
 
-  if (!path) {
-    homedir = getenv("HOME");
-    if (!homedir)
-      homedir = "";
-    path = su_sprintf(autohome, "%s/.sip/auth", homedir);
-  }
+  if (!tls_key_file && !tls_certificate_file) {
+    /* The files in a certificate directory (TPTAG_CERTIFICATE), by default
+       ~/.sip/auth: wss.key, wss.crt and ca-bundle.crt, or wss.pem */
+    if (!path) {
+      homedir = getenv("HOME");
+      if (!homedir)
+        homedir = "";
+      path = su_sprintf(autohome, "%s/.sip/auth", homedir);
+    }
 
-  wspri->ssl_ctx = tport_wss_create_ssl_ctx(path);
-  if (!wspri->ssl_ctx) {
+    wspri->ssl_ctx = tport_wss_create_ssl_ctx(path);
+    if (!wspri->ssl_ctx) {
+      su_home_zap(autohome);
+      return -1;
+    }
+
+    wspri->ssl_method = SSLv23_server_method();
+    wspri->ws_secure = 1;
+
     su_home_zap(autohome);
-    return -1;
+    return tport_ws_init_primary(pri, tpn, ai, tags, return_culprit);
   }
 
-  wspri->ssl_method = SSLv23_server_method();
+  /* The files one by one (TPTAG_TLS_CERTIFICATE_*) */
+  if( NULL != tls_key_file ) {
+    key = su_sprintf(autohome, "%s", tls_key_file);
+    if (access(key, R_OK) != 0) {
+          SU_DEBUG_1(("%s(%p): tls key = %s does not exist or could not be accessed\n", __func__, (void *)pri, key));
+    }
+  }
+  else {
+      SU_DEBUG_1(("%s(%p): tls key file (TPTAG_TLS_CERTIFICATE_KEY_FILE) is required and not specified\n", __func__, (void *)pri));
+      return *return_culprit = "tport_ws_init_primary_secure", -1;
+  }
+  if( NULL != tls_certificate_file ) {
+    cert = su_sprintf(autohome, "%s", tls_certificate_file);
+    if (access(cert, R_OK) != 0) {
+          SU_DEBUG_1(("%s(%p): tls cert = %s does not exist or could not be accessed\n", __func__, (void *)pri, cert));
+    }
+  }
+  else {
+      SU_DEBUG_1(("%s(%p): tls certificate file (TPTAG_TLS_CERTIFICATE_FILE) is required and not specified\n", __func__, (void *)pri));
+      return *return_culprit = "tport_ws_init_primary_secure", -1;
+  }
+  if( NULL != tls_chain_file ) {
+    chain = su_sprintf(autohome, "%s", tls_chain_file);
+    if (access(chain, R_OK) != 0) {
+          SU_DEBUG_1(("%s(%p): tls chain file = %s does not exist or could not be accessed\n", __func__, (void *)pri, chain));
+    }
+  }
+  wspri->ws_key = su_strdup(pri->pri_home, key);
+  wspri->ws_cert = su_strdup(pri->pri_home, cert);
+  wspri->ws_chain = su_strdup(pri->pri_home, chain);
+  wspri->ws_ciphers = su_strdup(pri->pri_home, tls_ciphers);
+
+  if (!(wspri->ssl_ctx = tport_ws_ssl_ctx(wspri)))
+    goto done;
+
   wspri->ws_secure = 1;
 
+  ret = tport_ws_init_primary(pri, tpn, ai, tags, return_culprit);
+
+ done:
   su_home_zap(autohome);
-  return tport_ws_init_primary(pri, tpn, ai, tags, return_culprit);
+  return ret;
 }
 
 int tport_ws_init_primary(tport_primary_t *pri,
@@ -515,13 +802,20 @@ int tport_ws_init_secondary(tport_t *self, int socket, int accepted,
 	  return *return_reason = "TCP_NODELAY", -1;
 
 #if defined(SO_KEEPALIVE)
+  SU_DEBUG_5(("%s(%p): Setting SO_KEEPALIVE to %d\n",
+                __func__, (void *)self, one));
+
   setsockopt(socket, SOL_SOCKET, SO_KEEPALIVE, (void *)&one, sizeof one);
 #endif
   one = 30;
 #if defined(TCP_KEEPIDLE)
+  SU_DEBUG_5(("%s(%p): Setting TCP_KEEPIDLE to %d\n",
+                __func__, (void *)self, one));
   setsockopt(socket, SOL_TCP, TCP_KEEPIDLE, (void *)&one, sizeof one);
 #endif
 #if defined(TCP_KEEPINTVL)
+  SU_DEBUG_5(("%s(%p): Setting TCP_KEEPINTVL to %d\n",
+                __func__, (void *)self, one));
   setsockopt(socket, SOL_TCP, TCP_KEEPINTVL, (void *)&one, sizeof one);
 #endif
 
@@ -546,6 +840,8 @@ int tport_ws_init_secondary(tport_t *self, int socket, int accepted,
   
   tport_set_secondary_timer(self);
 
+  SU_DEBUG_3(("%p initialize ws%s transport %p.\n", (void *) self, wstp->ws_secure ? "s" : "", (void *) &wstp->ws));
+
   return 0;
 }
 
@@ -554,10 +850,29 @@ static void tport_ws_deinit_secondary(tport_t *self)
 	tport_ws_t *wstp = (tport_ws_t *)self;
 
 	if (wstp->ws_initialized == 1) {
-		SU_DEBUG_1(("%p destroy ws%s transport %p.\n", (void *) self, wstp->ws_secure ? "s" : "", (void *) &wstp->ws));
+		SU_DEBUG_4(("%s(%p) " TPN_FORMAT " destroy ws%s transport %p.\n", 
+      __func__, (void *) self, TPN_ARGS(self->tp_name), wstp->ws_secure ? "s" : "", (void *) &wstp->ws));
 		ws_destroy(&wstp->ws);
 		wstp->ws_initialized = -1;
 	}
+  else {
+		SU_DEBUG_4(("%s(%p) "  TPN_FORMAT " NOT destroying ws%s transport %p because initialized is %d\n", 
+      __func__, (void *) self, TPN_ARGS(self->tp_name), wstp->ws_secure ? "s" : "", (void *) &wstp->ws, wstp->ws_initialized == 1));
+  }
+}
+
+/* tport_close() calls this before it closes the socket. Tear down the
+ * WebSocket and TLS layers now, while the socket is still this
+ * connection's: done later, from tport_ws_deinit_secondary() when the last
+ * reference goes, the TLS close_notify would be written to an fd that may
+ * belong to another connection by then. */
+static void tport_ws_shutdown(tport_t *self, int how)
+{
+  if (how >= 2)
+    tport_ws_deinit_secondary(self);
+
+  if (self->tp_socket != INVALID_SOCKET)
+    shutdown(self->tp_socket, how);
 }
 
 static int tport_ws_setsndbuf(int socket, int atleast)
@@ -623,22 +938,49 @@ int tport_ws_ping(tport_t *self, su_time_t now)
 /** Send pong */
 int tport_ws_pong(tport_t *self)
 {
+  ssize_t n;
   self->tp_ping = 0;
 
   if (tport_has_queued(self) || !self->tp_params->tpp_pong2ping)
     return 0;
 
-  SU_DEBUG_7(("%s(%p): %s to " TPN_FORMAT "%s\n",
-	      __func__, (void *)self,
-	      "sending PONG", TPN_ARGS(self->tp_name), ""));
+  n = send(self->tp_socket, "\r\n", 2, 0);
 
-  return send(self->tp_socket, "\r\n", 2, 0);
+  SU_DEBUG_7(("%s(%p): %ld bytes %s to " TPN_FORMAT "%s\n",
+	      __func__, (void *)self, n, 
+	      "sent PONG", TPN_ARGS(self->tp_name), ""));
+
+  return n;
 }
 
-/** Calculate next timeout for logical layer */
+/** Send WebSocket text frame with payload CRLF */
+int tport_ws_send_crlf_text_frame(tport_t *self)
+{
+    tport_ws_t *wstp = (tport_ws_t *)self;
+    ssize_t n;
+    self->tp_ping = 0;
+
+    if (tport_has_queued(self) || !self->tp_params->tpp_pong2ping)
+        return 0;
+
+    // Prepare the CRLF payload
+    char crlf_payload[2] = { '\r', '\n' };
+
+    // Use ws_write_frame to send a text frame with the CRLF payload
+    n = ws_write_frame(&wstp->ws, 0x1 /* opcode for text frame */, crlf_payload, sizeof(crlf_payload));
+
+    SU_DEBUG_7(("%s(%p): %ld bytes %s to " TPN_FORMAT "%s\n",
+                __func__, (void *)self, n, 
+                "sent TEXT FRAME with CRLF", TPN_ARGS(self->tp_name), ""));
+
+    return n;
+}
+
+/** Calculate when to retry the handshake (upstream d5ef6736) */
 int tport_next_logical_layer_establish(tport_t *self,
-			 su_time_t *return_target,
-			 char const **return_why, unsigned timeout)
+				       su_time_t *return_target,
+				       char const **return_why,
+				       unsigned timeout)
 {
   if (timeout != 0 && timeout != UINT_MAX) {
     if (!tport_has_queued(self)) {
@@ -651,14 +993,17 @@ int tport_next_logical_layer_establish(tport_t *self,
   return 0;
 }
 
-
-/** Calculate next timer for WS. */
+/** Calculate next timer for WS.
+ *
+ * Until the TLS and WebSocket handshakes are done, wake up to retry them
+ * and drop the connection after 5 seconds. There is no TCP keepalive: a
+ * raw CRLF ping is not valid on a WebSocket. */
 int tport_ws_next_timer(tport_t *self,
 			 su_time_t *return_target,
 			 char const **return_why)
 {
+	/* The primary's shared parameter; read only, it is not per connection */
 	unsigned timeout = self->tp_params->tpp_keepalive;
-
 	tport_ws_t *wstp = (tport_ws_t *)self;
 	int ll = establish_logical_layer(&wstp->ws);
 	int punt = 0;
@@ -667,21 +1012,18 @@ int tport_ws_next_timer(tport_t *self,
 		punt = 1;
 	} else if (ll < 0) {
 		time_t now = time(NULL);
-		su_time_t sunow = su_now();
 		if (now - wstp->connected > 5) {
 			punt = 2;
 		}
-
-		self->tp_ltime = sunow;
+		self->tp_ltime = su_now();
 	} else {
 		timeout = 0;
 	}
 
 	if (punt) {
-		ws_destroy(&wstp->ws);
 		tport_close(self);
 
-		SU_DEBUG_7(("%s(%p): %s to " TPN_FORMAT "%s\n",
+		SU_DEBUG_4(("%s(%p): %s to " TPN_FORMAT "%s\n",
 					__func__, (void *)self,
 					(punt == 2 ? "Timeout establishing SSL" : "Error establishing SSL"), TPN_ARGS(self->tp_name), ""));
 		if (wstp->ws.secure)
@@ -700,7 +1042,6 @@ void tport_ws_timer(tport_t *self, su_time_t now)
   tport_ws_t *wstp = (tport_ws_t *)self;
 
   if (!strcmp("wss", self->tp_protoname) && !wstp->ws.secure_established) {
-    ws_destroy(&wstp->ws);
     tport_close(self);
   } else {
     tport_recv_timeout_timer(self, now);

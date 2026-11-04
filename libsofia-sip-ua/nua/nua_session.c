@@ -3536,7 +3536,7 @@ int nua_update_server_init(nua_server_request_t *sr)
   ss = nua_dialog_usage_private(sr->sr_usage);
 
   /* Do session timer negotiation */
-  if (request->sip_session_expires)
+  if (ss && request->sip_session_expires)
     session_timer_store(ss->ss_timer, request);
 
   if (sr->sr_sdp) {		/* Check for overlap */

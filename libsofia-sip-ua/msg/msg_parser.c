@@ -967,8 +967,8 @@ issize_t extract_first(msg_t *msg, msg_pub_t *mo, char b[], isize_t bsiz, int eo
     return -1;
 
   if (xtra) {
-    char *bb = memcpy(MSG_HEADER_DATA(h), b, xtra - 1);
-    h->sh_data = b, h->sh_len = n + crlf;
+    char *bb = memcpy(MSG_HEADER_DATA(h), b + k, xtra - 1);
+    h->sh_data = b + k, h->sh_len = n - k + crlf;
     b = bb; n = xtra - 1;
   }
   else {
@@ -1914,6 +1914,8 @@ int msg_serialize(msg_t *msg, msg_pub_t *pub)
     return errno = EINVAL, -1;
   if (pub == NULL)
     pub = msg->m_object;
+  if (pub == NULL)
+    return errno = EINVAL, -1;
 
   assert(pub);
 
@@ -2490,7 +2492,7 @@ msg_hclass_offset(msg_mclass_t const *mc, msg_pub_t const *mo, msg_hclass_t *hc)
     if (hc->hc_hash == mc->mc_payload[0].hr_class->hc_hash) return (msg_header_t **)((char *)mo + mc->mc_payload[0].hr_offset);
     if (hc->hc_hash == mc->mc_unknown[0].hr_class->hc_hash) return (msg_header_t **)((char *)mo + mc->mc_unknown[0].hr_offset);
     if (hc->hc_hash == mc->mc_error[0].hr_class->hc_hash) return (msg_header_t **)((char *)mo + mc->mc_error[0].hr_offset);
-    if (hc->hc_hash == mc->mc_multipart[0].hr_class->hc_hash) return (msg_header_t **)((char *)mo + mc->mc_multipart[0].hr_offset);
+    if (mc->mc_multipart[0].hr_class->hc_hash && hc->hc_hash == mc->mc_multipart[0].hr_class->hc_hash) return (msg_header_t **)((char *)mo + mc->mc_multipart[0].hr_offset);
   }
 
   return NULL;

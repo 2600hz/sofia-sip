@@ -5,7 +5,7 @@ dnl Licensed under LGPL. See file COPYING.
 dnl
 dnl ref: http://www.gnu.org/software/autoconf/manual/autoconf.info.gz
 dnl
-AC_PREREQ(2.57)
+AC_PREREQ([2.71])
 
 dnl information on the package
 dnl ---------------------------
@@ -51,9 +51,15 @@ AC_PROG_INSTALL
 AC_PROG_CPP
 AC_CHECK_PROG(ETAGS, etags, etags, echo)
 AC_CHECK_TOOL(AR, ar, ar)
+dnl automake < 1.17 defaults ARFLAGS to 'cru'; modern ar ignores 'u'
+dnl (deterministic mode is the default) and warns on every archive.
+dnl ARFLAGS is automake's (plain .a), AR_FLAGS is libtool's.
+: ${ARFLAGS=cr}
+: ${AR_FLAGS=cr}
+AC_SUBST([ARFLAGS])
+AC_SUBST([AR_FLAGS])
 AC_CHECK_TOOL(LD, ld, ld)
-AC_PROG_LIBTOOL
-AM_PROG_CC_C_O
+LT_INIT
 
 SAC_ENABLE_NDEBUG
 SAC_ENABLE_EXPENSIVE_CHECKS
@@ -91,7 +97,7 @@ AX_COMPILER_VENDOR
 
 #  Enable 64 bit build
 AC_ARG_ENABLE(64,
-[AC_HELP_STRING([--enable-64],[build with 64 bit support])],[enable_64="$enable_64"],[enable_64="no"])
+[AS_HELP_STRING([--enable-64],[build with 64 bit support])],[enable_64="$enable_64"],[enable_64="no"])
 
 if test "x${ax_cv_c_compiler_vendor}"  =  "xsun" ; then
     if test "${enable_64}" = "yes"; then
@@ -114,7 +120,7 @@ AC_SUBST(SOFIA_PLAT_CFLAGS, $SOFIA_PLAT_CFLAGS)
 
 ### checks for header files
 ### -----------------------
-AC_HEADER_STDC
+
 
 ### checks for declarations
 ### -----------------------
@@ -224,7 +230,6 @@ AC_C_VAR_FUNC
 AC_C_MACRO_FUNCTION
 AC_C_KEYWORD_STRUCT
 
-AC_HEADER_TIME
 AC_TYPE_SIZE_T
 
 AC_SYS_SA_LEN

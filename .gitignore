@@ -86,3 +86,8 @@ libsofia-sip-ua/su/su_tag_dll.c
 libsofia-sip-ua/tport/tport_tag_dll.c
 libsofia-sip-ua/url/url_tag_dll.c
 win32/gawk.exe
+*_tag_ref.c
+config.h.in~
+TAGS
+/man/
+/fuzz-out/

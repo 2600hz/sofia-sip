@@ -66,6 +66,14 @@ typedef struct tls_issues_s {
   int   version;	/* For tls1, version is 1. When ssl3/ssl2 is
 			 * used, it is 0. */
   unsigned timeout;	/* Maximum session lifetime in seconds */
+  int   use_cert_chain; /* If non-zero, load 'cert' with
+			 * SSL_CTX_use_certificate_chain_file() so that any
+			 * intermediates in the file are sent too.  Only the
+			 * client (outbound) context sets this; the listener
+			 * keeps the historical single-certificate load. */
+  int   sni;		/* If non-zero, send the server_name (SNI) extension
+			 * on outbound connections.  Never sent for bare IP
+			 * destinations (RFC 6066). */
 } tls_issues_t;
 
 typedef struct tport_tls_s {
@@ -77,11 +85,19 @@ typedef struct tport_tls_s {
 typedef struct tport_tls_primary_s {
   tport_primary_t tlspri_pri[1];
   tls_t *tlspri_master;
+  /* Context used for outbound (client) connections.  Aliases tlspri_master
+     unless a distinct client identity was configured, so it is only freed when
+     the two differ. */
+  tls_t *tlspri_client_master;
+  /* New contexts prepared by a reload, until it swaps them in */
+  tls_t *tlspri_reload, *tlspri_client_reload;
 } tport_tls_primary_t;
 
 tls_t *tls_init_master(tls_issues_t *tls_issues);
 tls_t *tls_init_secondary(tls_t *tls_master, int sock, int accept);
 int tls_reload_cert(tls_t *tls, tls_issues_t *ti);
+tls_t *tls_reload_prepare(tls_t *tls_master);
+void tls_reload_commit(tls_t *tls_master, tls_t *fresh);
 void tport_tls_free(tls_t *tls);
 int tls_get_socket(tls_t *tls);
 void tls_log_errors(unsigned level, char const *s, unsigned long e);
@@ -92,6 +108,7 @@ int tls_pending(tls_t const *tls);
 
 int tls_connect(su_root_magic_t *magic, su_wait_t *w, tport_t *self);
 ssize_t tls_write(tls_t *tls, void *buf, size_t size);
+int tls_pong(tls_t *tls);
 int tls_want_write(tls_t *tls, int events);
 
 int tls_events(tls_t const *tls, int flags);

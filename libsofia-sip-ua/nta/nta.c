@@ -99,6 +99,9 @@
 /* From AM_INIT/AC_INIT in our "config.h" */
 char const nta_version[] = PACKAGE_VERSION;
 
+int use_sres_search = -1;
+#define SRES_NO_CACHE (getenv("SOFIA_SRES_NO_CACHE") != NULL)
+
 #if HAVE_FUNC
 #elif HAVE_FUNCTION
 #define __func__ __FUNCTION__
@@ -634,7 +637,9 @@ static int agent_get_params(nta_agent_t *agent, tagi_t *tags);
 /* Transport interface */
 static sip_via_t const *agent_tport_via(tport_t *tport);
 static int outgoing_insert_via(nta_outgoing_t *orq, sip_via_t const *);
+static int outgoing_update_contact(nta_outgoing_t *orq, tport_t* tp);
 static int nta_tpn_by_via(tp_name_t *tpn, sip_via_t const *v, int *using_rport);
+static int nta_tpn_by_url(su_home_t *home, tp_name_t *tpn, char const **scheme, char const **port, url_string_t const *us);
 
 static msg_t *nta_msg_create_for_transport(nta_agent_t *agent, int flags,
 					   char const data[], usize_t dlen,
@@ -895,6 +900,14 @@ nta_agent_t *nta_agent_create(su_root_t *root,
   if (root == NULL)
     return su_seterrno(EINVAL), NULL;
 
+  if (-1 == use_sres_search) {
+    char *s = getenv("SOFIA_SEARCH_DOMAINS");
+    use_sres_search = (NULL == s ? 0 : 1);
+    if (use_sres_search) {
+        SU_DEBUG_7(("nta_agent_create: SOFIA_SEARCH_DOMAINS %s, using sres_search instead of sres_query (search option in resolv.conf will be applied\n", s));
+    }
+  }
+
   ta_start(ta, tag, value);
 
   if ((agent = su_home_new(sizeof(*agent)))) {
@@ -1027,7 +1040,65 @@ nta_agent_t *nta_agent_create(su_root_t *root,
   }
 
   ta_end(ta);
+  return NULL;
+}
 
+/**
+ * DH: added for memory tracking/debugging
+ * return next leg/transaction after the one indicated, or the first in the hash table if NULL
+*/
+nta_leg_t* nta_get_next_dialog_from_hash(nta_agent_t *agent, nta_leg_t* prev) {
+  if (agent) {
+    leg_htable_t *lht = agent->sa_dialogs;
+    size_t i;
+    int found = 0;
+
+    if (lht->lht_used == 0) return NULL;
+
+    for (i = 0; i < lht->lht_size; i++) {
+      nta_leg_t* leg = lht->lht_table[i];
+      if (leg) {
+        if (NULL == prev || found) return leg;
+        if (leg == prev) found = 1;
+      }
+    }
+  }
+  return NULL;
+}
+nta_outgoing_t* nta_get_next_client_txn_from_hash(nta_agent_t *agent, nta_outgoing_t* prev) {
+  if (agent) {
+    outgoing_htable_t *oht = agent->sa_outgoing;
+    size_t i;
+    int found = 0;
+
+    if (oht->oht_used == 0) return NULL;
+
+    for (i = 0; i < oht->oht_size; i++) {
+      nta_outgoing_t* leg = oht->oht_table[i];
+      if (leg) {
+        if (NULL == prev || found) return leg;
+        if (leg == prev) found = 1;
+      }
+    }
+  }
+  return NULL;
+}
+nta_incoming_t* nta_get_next_server_txn_from_hash(nta_agent_t *agent, nta_incoming_t* prev) {
+  if (agent) {
+    incoming_htable_t *iht = agent->sa_incoming;
+    size_t i;
+    int found = 0;
+
+    if (iht->iht_used == 0) return NULL;
+
+    for (i = 0; i < iht->iht_size; i++) {
+      nta_incoming_t* leg = iht->iht_table[i];
+      if (leg) {
+        if (NULL == prev || found) return leg;
+        if (leg == prev) found = 1;
+      }
+    }
+  }
   return NULL;
 }
 
@@ -1125,6 +1196,26 @@ int nta_agent_reload_tls(nta_agent_t *agent, char const *cert_dir)
   if (!agent || !agent->sa_tports)
     return -1;
   return tport_reload_tls(agent->sa_tports, cert_dir);
+}
+
+/** Reload TLS and WSS certificates from the files the transports use.
+ *
+ * Open connections, and the calls and transactions on them, keep the
+ * certificate they were set up with. If any transport's files cannot be
+ * loaded, none of them changes. Encrypted keys must use the passphrase the
+ * transports were bound with. Call from the agent's root thread.
+ *
+ * @return the number of transports reloaded, or -1 if any of them failed
+ *
+ * @sa tport_reload_tls_files()
+ */
+int nta_agent_reload_tls_files(nta_agent_t *agent)
+{
+  if (!agent || !agent->sa_tports) {
+    errno = EINVAL;
+    return -1;
+  }
+  return tport_reload_tls_files(agent->sa_tports);
 }
 
 /** Return agent context. */
@@ -2079,6 +2170,37 @@ char const *stateless_branch(nta_agent_t *sa,
   return su_sprintf(msg_home(msg), "branch=z9hG4bK.%s", branch);
 }
 
+int nta_get_outbound_tport_name_for_url( nta_agent_t const *a, su_home_t *home, url_string_t const *us, void** ppTport ) {
+  char const *scheme = NULL;
+  char const *port = NULL;
+  tp_name_t tpn[1] = {{ NULL }};
+
+  int rc = nta_tpn_by_url(home, tpn, &scheme, &port, us) ;
+  if( rc < 0 ) {
+    return rc ;
+  }
+  if (!tpn->tpn_port) {
+    tpn->tpn_port = "";
+  }
+
+  tport_t* tp = tport_by_name(a->sa_tports, tpn);
+  if (!tp) {
+    tp = tport_by_protocol(a->sa_tports, tpn->tpn_proto);
+  }
+  if( tp ) {
+    if (tpn->tpn_port[0] == '\0') {
+      if (tport_has_tls(tp))
+        tpn->tpn_port = "5061";
+      else
+        tpn->tpn_port = "5060";
+    }
+  }
+
+  *ppTport = tp ;
+
+  return NULL == tp ? -1 : 0;
+}
+
 /* ====================================================================== */
 /* 2) Transport interface */
 
@@ -2172,11 +2294,20 @@ static tport_stack_class_t nta_agent_class[1] =
  * ephemeral port.
  *
  * The "transport" parameter determines the transport protocol that is used
- * and how they are preferred. If no protocol is specified, both UDP and TCP
- * are used for SIP URL and TLS for SIPS URL. The preference can be
- * indicated with a comma-separated list of transports, for instance,
- * parameter @code transport=tcp,udp @endcode indicates that TCP is
- * preferred to UDP.
+ * and how they are preferred. If no protocol is specified, a SIP URL binds
+ * UDP, TCP, SCTP (when built with it) and WS, and a SIPS URL binds TLS, WSS
+ * and WS. The preference can be indicated with a comma-separated list of
+ * transports, for instance, parameter @code transport=tcp,udp @endcode
+ * indicates that TCP is preferred to UDP.
+ *
+ * @note Without a "transport" parameter, the stream transports share one
+ * port: WS listens on the TCP port, and WSS and WS on the TLS port. The
+ * listening sockets set SO_REUSEPORT (see su_setreuseaddr()), so the kernel
+ * spreads incoming connections between them, and a WebSocket client can
+ * land on the TCP listener and the other way round. Name the transports,
+ * and give WS and WSS ports of their own, e.g.
+ * @code sip:*:5060;transport=udp,tcp @endcode and
+ * @code sip:*:8080;transport=ws @endcode
  *
  * The "maddr" parameter determines to which address the stack binds in
  * order to listen for incoming requests. An "*" in "maddr" parameter is
@@ -2607,6 +2738,82 @@ sip_via_t const *agent_tport_via(tport_t *tport)
   return v;
 }
 
+static 
+int outgoing_update_contact(nta_outgoing_t *orq, tport_t* tp) {
+  int rc = -1 ;
+  msg_t* msg = orq->orq_request ;
+  sip_t* sip = sip_object( msg ) ;
+
+  // don't do this if we are proxying a request (i.e multiple vias) or if it is IP6
+  // (Contact: * and non-SIP URIs have no host)
+  if (sip->sip_contact && sip->sip_contact->m_url->url_host &&
+    sip->sip_via && !sip->sip_via->v_next && '[' != sip->sip_contact->m_url->url_host[0] && 
+    sip->sip_request &&  sip->sip_request->rq_method != sip_method_register) {
+    const tp_name_t* tpn = tport_name( tport_parent(tp) ) ;
+
+    int hostChanged = tpn->tpn_host && sip->sip_contact->m_url->url_host 
+      && 0 != strcmp( tpn->tpn_host, sip->sip_contact->m_url->url_host ) 
+      && (!tpn->tpn_canon || 0 != strcmp( tpn->tpn_canon, sip->sip_contact->m_url->url_host)) ;
+    int portChanged = tpn->tpn_port && sip->sip_contact->m_url->url_port && 0 != strcmp( tpn->tpn_port, sip->sip_contact->m_url->url_port ) ;
+
+    /* if host or port of the actual tport is different than specified in the contact header then update */
+    if( hostChanged || portChanged ) {
+
+      /* if the original host in the Contact header is a DNS name, leave it */
+      const char* szHost = sip->sip_contact->m_url->url_host;
+      int isDotDecimal = 1;
+      while (*szHost) {
+        isDotDecimal = *szHost == '.' || (*szHost >= '0' && *szHost <= '9');
+        if (!isDotDecimal) break;
+        szHost++;
+      }
+
+      if (!isDotDecimal) {
+        SU_DEBUG_7(("%s: NOT updating contact because original contact is a dns name %s\n", __func__, sip->sip_contact->m_url->url_host)) ;
+      }
+      else {
+        su_home_t* home = msg_home(orq->orq_request) ;
+        SU_DEBUG_7(("%s: updating contact to  " TPN_FORMAT "\n", __func__, TPN_ARGS(tpn)));
+        if( tpn->tpn_proto ) {
+          char transport[16] ;
+          strcpy( transport, "transport=" ) ;
+          strcat( transport, tpn->tpn_proto) ;
+          url_strip_transport( sip->sip_contact->m_url );
+          url_param_add(home, sip->sip_contact->m_url, transport);
+        }
+
+        sip_contact_t *m = sip->sip_contact ;
+        const char* host = m->m_url->url_host ;
+        const char* port = m->m_url->url_port ;
+        char *s ;
+        msg_header_t *h = NULL ;
+
+        m->m_url->url_host = tpn->tpn_canon ? tpn->tpn_canon : tpn->tpn_host ;
+        m->m_url->url_port = tpn->tpn_port ;
+
+        /* Encode at full length: a Contact can be longer than 255 bytes */
+        s = sip_header_as_string(home, (sip_header_t *)m) ;
+
+        m->m_url->url_host = host ;
+        m->m_url->url_port = port ;
+
+        if (s)
+          h = msg_header_make(home, sip_contact_class, s) ;
+
+        /* Keep the original Contact if the new one cannot be made */
+        if (h && msg_header_replace(msg, (msg_pub_t*) sip, (msg_header_t *) m, h) == 0)
+          su_free( home, m) ;
+        else
+          SU_DEBUG_3(("%s: cannot update Contact\n", __func__)) ;
+
+        su_free( home, s) ;
+      }
+    }
+    rc = 0 ;
+  }
+  return rc ;
+}
+
 /** Insert @Via to a request message */
 static
 int outgoing_insert_via(nta_outgoing_t *orq,
@@ -2668,7 +2875,7 @@ int outgoing_insert_via(nta_outgoing_t *orq,
     clear = 1, v->v_port = via->v_port;
 
   if (clear)
-    msg_fragment_clear(v->v_common);
+    msg_fragment_clear_chain((msg_header_t *)v);
 
   return 0;
 }
@@ -3148,7 +3355,12 @@ void agent_recv_request(nta_agent_t *agent,
   url->url_params = NULL;
   agent_aliases(agent, url, tport); /* canonize urls */
 
-  if (method != sip_method_subscribe && (leg = leg_find(agent,
+  /* A user agent (NTATAG_UA(1), as nua sets it) gets SUBSCRIBE on the
+   * default leg: nua and its applications find the subscription themselves.
+   * Otherwise (drachtio-server) a refreshing SUBSCRIBE reaches its dialog
+   * like any other in-dialog request. */
+  if ((method != sip_method_subscribe || !agent->sa_is_a_uas) &&
+      (leg = leg_find(agent,
 		      method_name, url,
 		      sip->sip_call_id,
 		      sip->sip_from->a_tag,
@@ -3266,6 +3478,8 @@ int agent_check_request_via(nta_agent_t *agent,
       memmove(hostport, hostport + 1, rlen);
       hostport[rlen] = '\0';
     }
+
+    msg_fragment_clear_chain((msg_header_t *)v);
 
     msg_header_replace_param(msg_home(msg), v->v_common,
 			     su_strdup(msg_home(msg), received));
@@ -3393,7 +3607,7 @@ void agent_recv_response(nta_agent_t *agent,
   agent->sa_stats->as_recv_msg++;
   agent->sa_stats->as_recv_response++;
 
-  SU_DEBUG_5(("nta: received %03d %s for %s (%u)\n",
+  SU_DEBUG_3(("nta: received %03d %s for %s (%u)\n",
 	      status, phrase, method, cseq));
 
   if (agent->sa_drop_prob && !tport_is_reliable(tport)) {
@@ -4128,7 +4342,7 @@ int nta_msg_request_complete(msg_t *msg,
     if (rq->rq_url->url_params) {
       rq->rq_url->url_params =
 	url_strip_param_string((char *)rq->rq_url->url_params, "method");
-      sip_fragment_clear(rq->rq_common);
+      msg_fragment_clear(rq->rq_common);
     }
 
     if (rq->rq_url->url_headers) {
@@ -4139,7 +4353,8 @@ int nta_msg_request_complete(msg_t *msg,
 	  return -1;
 	msg_header_parse_str(msg, (msg_pub_t*)sip, s);
       }
-      rq->rq_url->url_headers = NULL, sip_fragment_clear(rq->rq_common);
+      rq->rq_url->url_headers = NULL;
+      msg_fragment_clear(rq->rq_common);
     }
   }
 
@@ -4157,7 +4372,7 @@ int nta_msg_request_complete(msg_t *msg,
     sip_from_tag(home, sip->sip_from, leg->leg_local->a_tag);
 
   if (sip->sip_from && !sip->sip_from->a_tag) {
-    sip_fragment_clear(sip->sip_from->a_common);
+    msg_fragment_clear(sip->sip_from->a_common);
     sip_from_add_param(home, sip->sip_from,
 		       nta_agent_newtag(home, "tag=%s", leg->leg_agent));
   }
@@ -5377,7 +5592,6 @@ int incoming_set_compartment(nta_incoming_t *irq, tport_t *tport, msg_t *msg,
 su_inline nta_incoming_t
   *incoming_call_callback(nta_incoming_t *, msg_t *, sip_t *);
 su_inline int incoming_final_failed(nta_incoming_t *irq, msg_t *);
-static void incoming_retransmit_reply(nta_incoming_t *irq, tport_t *tport);
 
 /** Create a default server transaction.
  *
@@ -6888,7 +7102,7 @@ int incoming_reply(nta_incoming_t *irq, msg_t *msg, sip_t *sip)
       agent->sa_stats->as_sent_response++;
     }
 
-    SU_DEBUG_5(("nta: %s %u %s for %s (%u)\n",
+    SU_DEBUG_3(("nta: %s %u %s for %s (%u)\n",
 		sending ? "sent" : "not sending",
 		status, sip->sip_status->st_phrase, method_name, cseq));
 
@@ -6999,7 +7213,6 @@ int incoming_final_failed(nta_incoming_t *irq, msg_t *msg)
 }
 
 /** @internal Retransmit the reply */
-static
 void incoming_retransmit_reply(nta_incoming_t *irq, tport_t *tport)
 {
   msg_t *msg = NULL;
@@ -7370,7 +7583,6 @@ static size_t outgoing_timer_c(outgoing_queue_t *q,
 static void outgoing_ack(nta_outgoing_t *orq, sip_t *sip);
 static msg_t *outgoing_ackmsg(nta_outgoing_t *, sip_method_t, char const *,
 			      tag_type_t tag, tag_value_t value, ...);
-static void outgoing_retransmit(nta_outgoing_t *orq);
 static void outgoing_trying(nta_outgoing_t *orq);
 static void outgoing_timeout(nta_outgoing_t *orq, uint32_t now);
 static int outgoing_complete(nta_outgoing_t *orq);
@@ -7480,6 +7692,7 @@ nta_outgoing_t *nta_outgoing_tcreate(nta_leg_t *leg,
   nta_outgoing_t *orq = NULL;
   ta_list ta;
   tagi_t const *tagi;
+  int rc = -1;
 
   if (leg == NULL)
     return NULL;
@@ -7495,22 +7708,37 @@ nta_outgoing_t *nta_outgoing_tcreate(nta_leg_t *leg,
 
   tagi = ta_args(ta);
 
-  if (sip_add_tagis(msg, sip, &tagi) < 0) {
+  rc = sip_add_tagis(msg, sip, &tagi);
+  if (rc < 0) {
     if (tagi && tagi->t_tag) {
       tag_type_t t = tagi->t_tag;
       SU_DEBUG_5(("%s(): bad tag %s::%s\n", __func__,
 		  t->tt_ns ? t->tt_ns : "", t->tt_name ? t->tt_name : ""));
     }
   }
-  else if (route_url == NULL && leg->leg_route &&
-	   leg->leg_loose_route &&
-	   !(route_url = (url_string_t *)leg->leg_route->r_url))
-    ;
-  else if (nta_msg_request_complete(msg, leg, method, name, request_uri) < 0)
-    ;
-  else
-    orq = outgoing_create(agent, callback, magic, route_url, NULL, msg,
-			  ta_tags(ta));
+  else if (!agent->sa_is_a_uas &&
+	   sip && sip->sip_from && sip->sip_from->a_tag &&
+	   leg->leg_local && leg->leg_local->a_tag) {
+     /* The application (drachtio-server) gives the From: its tag is the leg's */
+     char const *tag = su_sprintf(msg_home(msg), "tag=%s", leg->leg_local->a_tag);
+     msg_header_replace_param(msg_home(msg), sip->sip_from->a_common, tag);
+  }
+
+  if (rc < 0 && agent->sa_is_a_uas) {
+      ; /* A user agent (nua) does not send a request with a bad tag */
+  }
+  else if (route_url == NULL && leg->leg_route && leg->leg_loose_route && !(route_url = (url_string_t *)leg->leg_route->r_url)) {
+      ; // do nothing
+  }
+  else {
+    rc = nta_msg_request_complete(msg, leg, method, name, request_uri);
+    if (rc < 0) {
+      SU_DEBUG_3(("%s: failed call to nta_msg_request_complete\n", __func__));
+    }
+    else {
+      orq = outgoing_create(agent, callback, magic, route_url, NULL, msg, ta_tags(ta));      
+    }
+  }
 
   ta_end(ta);
 
@@ -7813,6 +8041,11 @@ uint32_t nta_outgoing_cseq(nta_outgoing_t const *orq)
   return orq != NULL && orq != NONE && orq->orq_cseq
     ? orq->orq_cseq->cs_seq : 0;
 }
+/** Get the call id of a client transaction
+*/
+SOFIAPUBFUN char const *nta_outgoing_call_id(nta_outgoing_t const *orq) {
+  return (orq != NULL && orq != NONE && orq->orq_call_id) ? orq->orq_call_id->i_id : NULL;
+}
 
 /**
  * Get the status code of a client transaction.
@@ -8112,7 +8345,7 @@ nta_outgoing_t *outgoing_create(nta_agent_t *agent,
     if (invalid >= 0) {
       explicit_transport = invalid > 0;
       resolved = tport_name_is_resolved(orq->orq_tpn);
-      sip_fragment_clear(sip->sip_request->rq_common);
+      msg_fragment_clear(sip->sip_request->rq_common);
     }
     orq->orq_url = url_hdup(home, sip->sip_request->rq_url);
   }
@@ -8232,8 +8465,17 @@ nta_outgoing_t *outgoing_create(nta_agent_t *agent,
 
     return retval;
   }
+  else if( stateless ) {
+    orq->orq_destroyed = 1 ;
+  }
 
-  assert(orq->orq_queue);
+  if (!orq->orq_queue) {
+    SU_DEBUG_3(("nta: outgoing_create: send failed to queue %s (%u)\n",
+                orq->orq_method_name, orq->orq_cseq->cs_seq));
+    orq->orq_request = NULL;
+    outgoing_free(orq);
+    return NULL;
+  }
 
   outgoing_insert(agent, orq);
 
@@ -8286,8 +8528,9 @@ outgoing_send_via(nta_outgoing_t *orq, tport_t *tp)
   orq->orq_tport = tport_ref(tp);
 
   if (orq->orq_pending && tp != old_tp) {
-    tport_release(old_tp, orq->orq_pending,
-		  orq->orq_request, NULL, orq, 0);
+    SU_DEBUG_4(("%s: tport(%p) old_tp(%p) orq(%p) calling tport_release because we have pending %u\n", 
+      __func__, tp, old_tp, orq, orq->orq_pending));
+    tport_release(old_tp, orq->orq_pending, orq->orq_request, NULL, orq, 0);
     orq->orq_pending = 0;
   }
 
@@ -8298,6 +8541,11 @@ outgoing_send_via(nta_outgoing_t *orq, tport_t *tp)
     outgoing_reply(orq, 503, "Cannot insert Via", 1);
     return;
   }
+
+  /* A user agent (nua) builds its Contact for the transport it uses; the
+   * applications on a stateless agent (drachtio-server) may not know it */
+  if (!orq->orq_agent->sa_is_a_uas)
+    outgoing_update_contact( orq, tp ) ;
 
 #if HAVE_SOFIA_SMIME
   {
@@ -8388,6 +8636,9 @@ outgoing_send(nta_outgoing_t *orq, int retransmit)
       tag = tptag_mtu, value = 65535;
 
     if (orq->orq_pending) {
+      SU_DEBUG_4(("%s: tport(%p) orq(%p) calling tport_release because we have pending %u\n", 
+        __func__, (void *)orq->orq_tport, (void *)orq, orq->orq_pending));
+
       tport_release(orq->orq_tport, orq->orq_pending,
 		    orq->orq_request, NULL, orq, 0);
       orq->orq_pending = 0;
@@ -8451,6 +8702,9 @@ outgoing_send(nta_outgoing_t *orq, int retransmit)
 
   if (orq->orq_pending) {
     assert(orq->orq_tport);
+    SU_DEBUG_4(("%s: tport(%p) orq(%p) calling tport_release because we have pending %u\n", 
+        __func__, orq->orq_tport, orq, orq->orq_pending));
+
     tport_release(orq->orq_tport, orq->orq_pending,
 		  orq->orq_request, NULL, orq, 0);
     orq->orq_pending = 0;
@@ -8514,7 +8768,7 @@ outgoing_try_tcp_instead(nta_outgoing_t *orq)
   tp = tport_by_name(orq->orq_agent->sa_tports, tpn);
   if (tp && tp != orq->orq_tport) {
     sip_t *sip = sip_object(orq->orq_request);
-    sip_fragment_clear(sip->sip_via->v_common);
+    msg_fragment_clear_chain((msg_header_t *)sip->sip_via);
     sip->sip_via->v_protocol = sip_transport_tcp;
 
     SU_DEBUG_5(("nta: %s (%u) too large for UDP, trying TCP\n",
@@ -8548,6 +8802,9 @@ outgoing_try_udp_instead(nta_outgoing_t *orq, int timeout)
   tp_name_t tpn[1];
 
   if (orq->orq_pending) {
+    SU_DEBUG_4(("%s: tport(%p) orq(%p) calling tport_release because we have pending %u\n", 
+      __func__, orq->orq_tport, orq, orq->orq_pending));
+
     tport_release(orq->orq_tport, orq->orq_pending,
 		  orq->orq_request, NULL, orq, 0);
     orq->orq_pending = 0;
@@ -8561,7 +8818,7 @@ outgoing_try_udp_instead(nta_outgoing_t *orq, int timeout)
   if (tp && tp != orq->orq_tport) {
     sip_t *sip = sip_object(orq->orq_request);
 
-    sip_fragment_clear(sip->sip_via->v_common);
+    msg_fragment_clear_chain((msg_header_t *)sip->sip_via);
     sip->sip_via->v_protocol = sip_transport_udp;
 
     SU_DEBUG_5(("nta: %s (%u) TCP %s, trying UDP\n",
@@ -8584,6 +8841,8 @@ outgoing_tport_error(nta_agent_t *agent, nta_outgoing_t *orq,
 
   if (orq->orq_pending) {
     assert(orq->orq_tport);
+    SU_DEBUG_4(("%s: tport(%p) orq(%p) calling tport_release because we have pending %u\n", 
+      __func__, orq->orq_tport, orq, orq->orq_pending));
     tport_release(orq->orq_tport, orq->orq_pending, orq->orq_request,
 		  NULL, orq, 0);
     orq->orq_pending = 0;
@@ -8625,7 +8884,15 @@ outgoing_tport_error(nta_agent_t *agent, nta_outgoing_t *orq,
 
   outgoing_print_tport_error(orq, 3, "", tpn, msg, error);
 
-  outgoing_reply(orq, SIP_503_SERVICE_UNAVAILABLE, 0);
+  /* A closed connection is 410 for drachtio-server; a user agent (nua)
+   * keeps 503, on which it and its applications fail over */
+  if (!agent->sa_is_a_uas &&
+      error == EPIPE && tpn && 0 != strcmp(tpn->tpn_proto, "udp")) {
+    outgoing_reply(orq, SIP_410_GONE, 0);
+  }
+  else {
+    outgoing_reply(orq, SIP_503_SERVICE_UNAVAILABLE, 0);
+  }
 }
 
 static
@@ -8637,8 +8904,8 @@ outgoing_print_tport_error(nta_outgoing_t *orq, int level, char *todo,
   char addr[SU_ADDRSIZE];
 
   su_llog(nta_log, level,
-	  "nta: %s (%u): %s%s (%u) with %s/[%s]:%u\n",
-	  orq->orq_method_name, orq->orq_cseq->cs_seq,
+	  "nta: %s %s (%u): %s%s (%u) with %s/[%s]:%u\n",
+	  orq->orq_method_name, orq->orq_call_id->i_id, orq->orq_cseq->cs_seq,
 	  todo, su_strerror(error), error,
 	  tpn->tpn_proto,
 	  su_inet_ntop(su->su_family, SU_ADDR(su), addr, sizeof(addr)),
@@ -8897,6 +9164,8 @@ outgoing_cut_off(nta_outgoing_t *orq)
   outgoing_reset_timer(orq);
 
   if (orq->orq_pending) {
+    SU_DEBUG_4(("%s: tport(%p) orq(%p) calling tport_release because we have pending %u\n", 
+      __func__, orq->orq_tport, orq, orq->orq_pending));
     tport_release(orq->orq_tport, orq->orq_pending,
 		  orq->orq_request, NULL, orq, 0);
   }
@@ -9458,8 +9727,12 @@ nta_outgoing_t *outgoing_find(nta_agent_t const *sa,
        oo = outgoing_htable_next(oht, oo)) {
     if (orq->orq_stateless)
       continue;
-    /* Accept terminated transactions when looking for original INVITE */
-    if (orq->orq_terminated && method2 != sip_method_invalid)
+    /* Accept terminated transactions when looking for original INVITE.
+     * Without NTATAG_UA (drachtio-server) a response to a terminated INVITE
+     * still finds it, so that a late 487 is routed to the transaction */
+    if (orq->orq_terminated &&
+	(sa->sa_is_a_uas ? method2 != sip_method_invalid
+			 : method2 != sip_method_invite))
       continue;
     if (hash != orq->orq_hash)
       continue;
@@ -9518,8 +9791,14 @@ int outgoing_recv(nta_outgoing_t *_orq,
     cancel->orq_delayed = 0;
 
     if (status < 200) {
+      SU_DEBUG_3(("%s: sending CANCEL after receiving late arriving 100 Trying\n", __func__));
       outgoing_send(cancel, 0);
-      outgoing_complete(orq);
+
+      /** DH: fix crash when it continued and asserted on or about line 9719 due to orq being cleared */
+      if (outgoing_complete(orq)) {
+         msg_destroy(msg);
+        return 0;
+      }
     }
     else {
       outgoing_reply(cancel, SIP_481_NO_TRANSACTION, 0);
@@ -9527,6 +9806,9 @@ int outgoing_recv(nta_outgoing_t *_orq,
   }
 
   if (orq->orq_pending) {
+    SU_DEBUG_4(("%s: tport(%p) orq(%p) calling tport_release because we have pending %u\n", 
+      __func__, orq->orq_tport, orq, orq->orq_pending));
+
     tport_release(orq->orq_tport, orq->orq_pending, orq->orq_request,
 		  msg, orq, status < 200);
     if (status >= 200)
@@ -9915,9 +10197,13 @@ int outgoing_reply(nta_outgoing_t *orq, int status, char const *phrase,
 
   assert(status == 202 || status >= 400);
 
-  if (orq->orq_pending)
+  if (orq->orq_pending) {
+    SU_DEBUG_4(("%s: tport(%p) orq(%p) calling tport_release because we have pending %u\n", 
+      __func__, orq->orq_tport, orq, orq->orq_pending));
+
     tport_release(orq->orq_tport, orq->orq_pending,
 		  orq->orq_request, NULL, orq, 0);
+  }
   orq->orq_pending = 0;
 
   orq->orq_delayed = 0;
@@ -10333,6 +10619,14 @@ outgoing_try_another(nta_outgoing_t *orq)
   if (sr == NULL)
     return 0;
 
+  /* Already resolving the next destination: starting another query here
+     would orphan sr_query, whose answer later runs against the wrong
+     sr_current (or, after the orq is freed, against freed memory). */
+  if (sr->sr_query) {
+    SU_DEBUG_5(("nta(%p): already resolving next destination\n", (void *)orq));
+    return 1;
+  }
+
   *orq->orq_tpn = *sr->sr_tpn;
   orq->orq_try_tcp_instead = 0, orq->orq_try_udp_instead = 0;
   outgoing_reset_timer(orq);
@@ -10571,7 +10865,7 @@ int outgoing_query_naptr(nta_outgoing_t *orq, char const *domain)
 
   sr->sr_target = domain;
 
-  answers = sres_cached_answers(orq->orq_agent->sa_resolver,
+  answers = SRES_NO_CACHE ? NULL : sres_cached_answers(orq->orq_agent->sa_resolver,
 				sres_type_naptr, domain);
 
   SU_DEBUG_5(("nta: for \"%s\" query \"%s\" %s%s\n",
@@ -10772,7 +11066,7 @@ int outgoing_query_srv(nta_outgoing_t *orq,
   sr->sr_target = sq->sq_domain;
   sr->sr_current = sq;
 
-  answers = sres_cached_answers(orq->orq_agent->sa_resolver,
+  answers = SRES_NO_CACHE ? NULL : sres_cached_answers(orq->orq_agent->sa_resolver,
 				sres_type_srv, sq->sq_domain);
 
   SU_DEBUG_5(("nta: for \"%s\" query \"%s\" %s%s\n",
@@ -10896,7 +11190,7 @@ int outgoing_query_aaaa(nta_outgoing_t *orq, struct sipdns_query *sq)
   sr->sr_target = sq->sq_domain;
   sr->sr_current = sq;
 
-  answers = sres_cached_answers(orq->orq_agent->sa_resolver,
+  answers = SRES_NO_CACHE ? NULL : sres_cached_answers(orq->orq_agent->sa_resolver,
 				sres_type_aaaa, sq->sq_domain);
 
   SU_DEBUG_5(("nta: for \"%s\" query \"%s\" %s%s\n",
@@ -10927,6 +11221,13 @@ void outgoing_answer_aaaa(sres_context_t *orq, sres_query_t *q,
   size_t i, j, found = 0;
   char *result, **results = NULL;
 
+  if (q && q != sr->sr_query) {
+    /* Answer to a query this resolver no longer tracks */
+    SU_DEBUG_3(("nta(%p): ignoring stale AAAA answer\n", (void *)orq));
+    sres_free_answers(orq->orq_agent->sa_resolver, answers);
+    return;
+  }
+
   assert(sq); assert(sq->sq_type == sres_type_aaaa);
 
   sr->sr_query = NULL;
@@ -10947,7 +11248,10 @@ void outgoing_answer_aaaa(sres_context_t *orq, sres_query_t *q,
   else
     goto done;
 
-  for (i = j = 0; answers[i]; i++) {
+  if (results == NULL)
+    found = 0;			/* nothing found, or out of memory */
+
+  for (i = j = 0; results && answers && answers[i]; i++) {
     char addr[SU_ADDRSIZE];
     sres_aaaa_record_t const *aaaa = answers[i]->sr_aaaa;
 
@@ -10983,7 +11287,7 @@ int outgoing_query_a(nta_outgoing_t *orq, struct sipdns_query *sq)
   sr->sr_target = sq->sq_domain;
   sr->sr_current = sq;
 
-  answers = sres_cached_answers(orq->orq_agent->sa_resolver,
+  answers = SRES_NO_CACHE ? NULL :  sres_cached_answers(orq->orq_agent->sa_resolver,
 				sres_type_a, sq->sq_domain);
 
   SU_DEBUG_5(("nta: for \"%s\" query \"%s\" %s%s\n",
@@ -10995,9 +11299,16 @@ int outgoing_query_a(nta_outgoing_t *orq, struct sipdns_query *sq)
     return 0;
   }
 
-  sr->sr_query = sres_query(orq->orq_agent->sa_resolver,
-			      outgoing_answer_a, orq,
-			      sres_type_a, sq->sq_domain);
+  if (use_sres_search) {
+    sr->sr_query = sres_search(orq->orq_agent->sa_resolver,
+              outgoing_answer_a, orq,
+              sres_type_a, sq->sq_domain);
+  }
+  else {
+    sr->sr_query = sres_query(orq->orq_agent->sa_resolver,
+              outgoing_answer_a, orq,
+              sres_type_a, sq->sq_domain);
+  }
 
   return outgoing_resolving(orq);
 }
@@ -11013,6 +11324,13 @@ void outgoing_answer_a(sres_context_t *orq, sres_query_t *q,
 
   int i, j, found = 0;
   char *result, **results = NULL;
+
+  if (q && q != sr->sr_query) {
+    /* Answer to a query this resolver no longer tracks */
+    SU_DEBUG_3(("nta(%p): ignoring stale A answer\n", (void *)orq));
+    sres_free_answers(orq->orq_agent->sa_resolver, answers);
+    return;
+  }
 
   assert(sq); assert(sq->sq_type == sres_type_a);
 
@@ -11034,7 +11352,10 @@ void outgoing_answer_a(sres_context_t *orq, sres_query_t *q,
   else 
     goto done;
 
-  for (i = j = 0; answers[i]; i++) {
+  if (results == NULL)
+    found = 0;			/* nothing found, or out of memory */
+
+  for (i = j = 0; results && answers && answers[i]; i++) {
     char addr[SU_ADDRSIZE];
     sres_a_record_t const *a = answers[i]->sr_a;
 
@@ -11058,7 +11379,15 @@ done:
   outgoing_query_results(orq, sq, results, found);
 }
 
+/* Defined in nua. Weak where possible: nta's own test programs link
+   without nua, and only nua asks for the results to be intercepted. */
+#if defined(__GNUC__) && defined(__ELF__)
+#define NTA_NUA_INTERCEPT_WEAK 1
+int nua_client_intercept_query_results(const void *handle, void *cr, nta_outgoing_t *orq, sip_t const *sip) __attribute__((weak));
+#else
+#define NTA_NUA_INTERCEPT_WEAK 0
 int nua_client_intercept_query_results(const void *handle, void *cr, nta_outgoing_t *orq, sip_t const *sip);
+#endif
 
 /** Store A/AAAA query results */
 static void
@@ -11115,9 +11444,14 @@ outgoing_query_results(nta_outgoing_t *orq,
       orq->orq_query_results = &orq_query_results;
 
       if (orq->orq_callback == outgoing_default_cb) {
-        int res = nua_client_intercept_query_results(orq->orq_intercept_query_results, NULL, orq, NULL);
-        /* No need to return here if res is 1 */
-        (void)res;
+#if NTA_NUA_INTERCEPT_WEAK
+        if (nua_client_intercept_query_results)
+#endif
+        {
+          int res = nua_client_intercept_query_results(orq->orq_intercept_query_results, NULL, orq, NULL);
+          /* No need to return here if res is 1 */
+          (void)res;
+        }
       } else {
         orq->orq_callback(orq->orq_magic, orq, NULL);
       }
@@ -11997,9 +12331,11 @@ nta_transport_(nta_agent_t *agent,
 tport_t *
 nta_incoming_transport(nta_agent_t *agent,
 		       nta_incoming_t *irq,
-		       msg_t *msg)
+	 	       msg_t *msg)
 {
-  return tport_ref(nta_transport_(agent, irq, msg));
+  tport_t* tp = nta_transport_(agent, irq, msg);
+  if (!tp || tport_is_shutdown(tp)) return NULL;
+  return tport_ref(tp);
 }
 
 nta_compressor_t *nta_agent_init_sigcomp(nta_agent_t *sa)
@@ -12015,6 +12351,15 @@ nta_compressor_t *nta_agent_init_sigcomp(nta_agent_t *sa)
   }
 
   return sa->sa_compressor;
+}
+const char* nta_incoming_remote_host(nta_incoming_t *irq) {
+  return irq ? irq->irq_tpn->tpn_host : NULL ;
+}
+const char* nta_incoming_remote_port(nta_incoming_t *irq) {
+  return irq ? irq->irq_tpn->tpn_port : NULL ;
+}
+const char* nta_incoming_protocol(nta_incoming_t *irq) {
+  return irq ? irq->irq_tpn->tpn_proto : NULL ;
 }
 
 void nta_agent_deinit_sigcomp(nta_agent_t *sa)
@@ -12042,7 +12387,15 @@ nta_outgoing_transport(nta_outgoing_t *orq)
   else
     return NULL;
 }
-
+const char* nta_outgoing_remote_host(nta_outgoing_t *orq) {
+  return orq ? orq->orq_tpn->tpn_host : NULL ;
+}
+const char* nta_outgoing_remote_port(nta_outgoing_t *orq) {
+  return orq ? orq->orq_tpn->tpn_port : NULL ;
+}
+const char* nta_outgoing_protocol(nta_outgoing_t *orq) {
+  return orq ? orq->orq_tpn->tpn_proto : NULL ;
+}
 
 struct sigcomp_compartment *
 nta_outgoing_compartment(nta_outgoing_t *orq)
@@ -12177,10 +12530,12 @@ int nta_agent_close_tports(nta_agent_t *agent)
     /* while */ if (oht->oht_table[i]) {
       nta_outgoing_t *orq = oht->oht_table[i];
 
-      if (orq->orq_pending && orq->orq_tport)
-	tport_release(orq->orq_tport, orq->orq_pending, orq->orq_request,
-		      NULL, orq, 0);
+      if (orq->orq_pending && orq->orq_tport) {
+        SU_DEBUG_4(("%s: tport(%p) orq(%p) calling tport_release because we have pending %u\n", 
+          __func__, orq->orq_tport, orq, orq->orq_pending));
 
+        tport_release(orq->orq_tport, orq->orq_pending, orq->orq_request, NULL, orq, 0);
+      }
       orq->orq_pending = 0;
       tport_unref(orq->orq_tport), orq->orq_tport = NULL;
     }

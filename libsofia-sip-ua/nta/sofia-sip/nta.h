@@ -141,6 +141,9 @@ SOFIAPUBFUN int nta_agent_reload_tls(nta_agent_t *agent, char const *cert_dir);
 SOFIAPUBFUN char const *nta_agent_version(nta_agent_t const *a);
 SOFIAPUBFUN nta_agent_magic_t *nta_agent_magic(nta_agent_t const *a);
 
+/** Reload TLS and WSS certificates from the files the transports use. */
+SOFIAPUBFUN int nta_agent_reload_tls_files(nta_agent_t *agent);
+
 SOFIAPUBFUN
 int nta_agent_add_tport(nta_agent_t *agent,
 			url_string_t const *url,
@@ -162,6 +165,18 @@ SOFIAPUBFUN int nta_agent_get_params(nta_agent_t *agent,
 
 SOFIAPUBFUN int nta_agent_get_stats(nta_agent_t *agent,
 				    tag_type_t tag, tag_value_t value, ...);
+
+/* DH: added, because sometimes it is necessary to know before sending which transport will be used for a request
+				e.g., in order to include an appropriate Contact header
+		Note: this does not (so far as I can tell) increment the ref count on the tport
+ */
+SOFIAPUBFUN int nta_get_outbound_tport_name_for_url( nta_agent_t const *a, su_home_t *home, 
+						url_string_t const *req_url, void** tpn ) ;
+
+/* DH: added for debugging purposes */
+nta_leg_t* nta_get_next_dialog_from_hash(nta_agent_t *agent, nta_leg_t* prev);
+nta_outgoing_t* nta_get_next_client_txn_from_hash(nta_agent_t *agent, nta_outgoing_t* prev);
+nta_incoming_t* nta_get_next_server_txn_from_hash(nta_agent_t *agent, nta_incoming_t* prev);
 
 /* ----------------------------------------------------------------------
  * 4) Message-level prototypes
@@ -405,6 +420,7 @@ SOFIAPUBFUN nta_outgoing_magic_t *nta_outgoing_magic(nta_outgoing_t const *orq,
 SOFIAPUBFUN int nta_outgoing_status(nta_outgoing_t const *orq);
 SOFIAPUBFUN sip_method_t nta_outgoing_method(nta_outgoing_t const *orq);
 SOFIAPUBFUN char const *nta_outgoing_method_name(nta_outgoing_t const *orq);
+SOFIAPUBFUN char const *nta_outgoing_call_id(nta_outgoing_t const *orq);
 SOFIAPUBFUN uint32_t nta_outgoing_cseq(nta_outgoing_t const *orq);
 SOFIAPUBFUN char const *nta_outgoing_branch(nta_outgoing_t const *orq);
 
@@ -444,6 +460,7 @@ nta_outgoing_t *nta_outgoing_find(nta_agent_t const *sa,
 				  sip_via_t const *v);
 
 SOFIAPUBFUN int nta_tport_keepalive(nta_outgoing_t *orq);
+SOFIAPUBFUN void outgoing_retransmit(nta_outgoing_t *orq);
 
 /* ----------------------------------------------------------------------
  * 8) Reliable provisional responses (100rel)

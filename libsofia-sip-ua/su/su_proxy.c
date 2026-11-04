@@ -653,13 +653,13 @@ int forwarder_shutdown(forwarder_t *f)
 void forwarder_close(forwarder_t *f)
 {
   su_sockaddr_t *su1, *su2;
-  char const *d1, *d2;
+  
   char buf1[SU_ADDRSIZE], buf2[SU_ADDRSIZE];
 
   if (f->f_upstream)
-    su1 = f->f_dest, su2 = f->f_peer->f_dest, d1 = "up", d2 = "down";
+    su1 = f->f_dest, su2 = f->f_peer->f_dest;
   else
-    su2 = f->f_dest, su1 = f->f_peer->f_dest, d2 = "up", d1 = "down";
+    su2 = f->f_dest, su1 = f->f_peer->f_dest;
 
   SU_DEBUG_3(("forwarder_close: connection from %s:%u to %s:%d\n",
 	      su_inet_ntop(su1->su_family, SU_ADDR(su1), buf1, sizeof(buf1)),

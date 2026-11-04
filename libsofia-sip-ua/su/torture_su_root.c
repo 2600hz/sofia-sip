@@ -336,7 +336,7 @@ static int register_test(root_test_t *rt)
 {
   int i;
   int s;
-  char *msg = "foo";
+  char const msg[] = "foo";
 
   BEGIN();
 
@@ -816,7 +816,7 @@ void usage(int exitcode)
 #if HAVE_ALARM
 #include <signal.h>
 
-static RETSIGTYPE sig_alarm(int s)
+static void sig_alarm(int s)
 {
   fprintf(stderr, "%s: FAIL! test timeout!\n", name);
   exit(1);

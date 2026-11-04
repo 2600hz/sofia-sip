@@ -180,8 +180,17 @@ static int tport_tls_init_master(tport_primary_t *pri,
   char *homedir;
   char *tbf = NULL;
   char const *path = NULL;
+  char const *tls_key_file = NULL ;
+  char const *tls_certificate_file = NULL ;
+  char const *tls_chain_file = NULL ;
+  char const *tls_client_certificate_file = NULL ;
+  char const *tls_client_key_file = NULL ;
+  char const *tls_client_passphrase = NULL ;
+  char const *tls_client_ca_file = NULL ;
+  unsigned tls_sni = 1;
   char const *tls_ciphers = NULL;
-  unsigned tls_version = 1;
+  //unsigned tls_version = 1;
+  unsigned tls_version = 7;
   unsigned tls_timeout = 300;
   unsigned tls_verify = 0;
   char const *passphrase = NULL;
@@ -191,6 +200,8 @@ static int tport_tls_init_master(tport_primary_t *pri,
   su_strlst_t const *tls_subjects = NULL;
   su_home_t autohome[SU_HOME_AUTO_SIZE(1024)];
   tls_issues_t ti = {0};
+  tls_issues_t ti_client = {0};
+  int have_client_identity = 0;
 
   su_home_auto(autohome, sizeof autohome);
 
@@ -208,55 +219,151 @@ static int tport_tls_init_master(tport_primary_t *pri,
 	  TPTAG_TLS_VERIFY_DEPTH_REF(tls_depth),
 	  TPTAG_TLS_VERIFY_DATE_REF(tls_date),
 	  TPTAG_TLS_VERIFY_SUBJECTS_REF(tls_subjects),
+    TPTAG_TLS_CERTIFICATE_KEY_FILE_REF(tls_key_file),
+    TPTAG_TLS_CERTIFICATE_FILE_REF(tls_certificate_file),
+    TPTAG_TLS_CERTIFICATE_CHAIN_FILE_REF(tls_chain_file),
+    TPTAG_TLS_CLIENT_CERTIFICATE_FILE_REF(tls_client_certificate_file),
+    TPTAG_TLS_CLIENT_CERTIFICATE_KEY_FILE_REF(tls_client_key_file),
+    TPTAG_TLS_CLIENT_PASSPHRASE_REF(tls_client_passphrase),
+    TPTAG_TLS_CLIENT_CA_FILE_REF(tls_client_ca_file),
+    TPTAG_TLS_SNI_REF(tls_sni),
 	  TAG_END());
 
-  if (!path) {
-    homedir = getenv("HOME");
-    if (!homedir)
-      homedir = "";
-    path = tbf = su_sprintf(autohome, "%s/.sip/auth", homedir);
-  }
 
-  if (path) {
-    ti.policy = tls_policy | (tls_verify ? TPTLS_VERIFY_ALL : 0);
-    ti.verify_depth = tls_depth;
-    ti.verify_date = tls_date;
+  if (tls_key_file || tls_certificate_file) {
+    /* The files one by one (TPTAG_TLS_CERTIFICATE_*) */
+    if( NULL != tls_key_file ) {
+      ti.key = su_sprintf(autohome, "%s", tls_key_file);
+      SU_DEBUG_9(("%s(%p): tls key file = %s\n", __func__, (void *)pri, tls_key_file));
+      if (access(ti.key, R_OK) != 0) {
+            SU_DEBUG_1(("%s(%p): tls key = %s does not exist or could not be accessed\n", __func__, (void *)pri, ti.key));
+      }
+    }
+    else {
+        SU_DEBUG_1(("%s(%p): tls key file (TPTAG_TLS_CERTIFICATE_KEY_FILE) is required and not specified\n", __func__, (void *)pri));
+        return *return_culprit = "tls_init_master", -1;
+    }
+    if( NULL != tls_certificate_file ) {
+      ti.cert = su_sprintf(autohome, "%s", tls_certificate_file);
+      SU_DEBUG_9(("%s(%p): tls cert file = %s\n", __func__, (void *)pri, tls_certificate_file));
+      if (access(ti.cert, R_OK) != 0) {
+            SU_DEBUG_1(("%s(%p): tls cert = %s does not exist or could not be accessed\n", __func__, (void *)pri, ti.cert));
+      }
+    }
+    else {
+        SU_DEBUG_1(("%s(%p): tls certificate file (TPTAG_TLS_CERTIFICATE_FILE) is required and not specified\n", __func__, (void *)pri));
+        return *return_culprit = "tls_init_master", -1;
+    }
+    if( NULL != tls_chain_file ) {
+      SU_DEBUG_9(("%s(%p): tls chain file = %s\n", __func__, (void *)pri, tls_chain_file));
+      ti.CAfile = su_sprintf(autohome, "%s", tls_chain_file);
+      ti.CApath = NULL ;
+      if (access(ti.CAfile, R_OK) != 0) {
+            SU_DEBUG_1(("%s(%p): tls CAfile = %s does not exist or could not be accessed\n", __func__, (void *)pri, ti.CAfile));
+      }
+    }
+    ti.configured = 1;
+  }
+  else {
+    /* The files in a certificate directory (TPTAG_CERTIFICATE), by default
+       ~/.sip/auth: agent.pem or tls.pem, cafile.pem or tls.pem */
+    if (!path) {
+      homedir = getenv("HOME");
+      if (!homedir)
+        homedir = "";
+      path = tbf = su_sprintf(autohome, "%s/.sip/auth", homedir);
+    }
+
     ti.configured = path != tbf;
     ti.randFile = su_sprintf(autohome, "%s/%s", path, "tls_seed.dat");
     ti.key = su_sprintf(autohome, "%s/%s", path, "agent.pem");
-	if (access(ti.key, R_OK) != 0) ti.key = NULL;
+    if (access(ti.key, R_OK) != 0) ti.key = NULL;
     if (!ti.key) ti.key = su_sprintf(autohome, "%s/%s", path, "tls.pem");
-    ti.passphrase = su_strdup(autohome, passphrase);
     ti.cert = ti.key;
     ti.CAfile = su_sprintf(autohome, "%s/%s", path, "cafile.pem");
-	if (access(ti.CAfile, R_OK) != 0) ti.CAfile = NULL;
+    if (access(ti.CAfile, R_OK) != 0) ti.CAfile = NULL;
     if (!ti.CAfile) ti.CAfile = su_sprintf(autohome, "%s/%s", path, "tls.pem");
-    if (tls_ciphers) ti.ciphers = su_strdup(autohome, tls_ciphers);
-    ti.version = tls_version;
-    ti.timeout = tls_timeout;
     ti.CApath = su_strdup(autohome, path);
 
     SU_DEBUG_9(("%s(%p): tls key = %s\n", __func__, (void *)pri, ti.key));
 
-    if (ti.key && ti.CAfile && ti.randFile) {
-      if (access(ti.key, R_OK) != 0) ti.key = NULL;
-      if (access(ti.randFile, R_OK) != 0) ti.randFile = NULL;
-      if (access(ti.CAfile, R_OK) != 0) ti.CAfile = NULL;
-      tlspri->tlspri_master = tls_init_master(&ti);
+    if (access(ti.key, R_OK) != 0) ti.key = NULL;
+    if (access(ti.randFile, R_OK) != 0) ti.randFile = NULL;
+    if (access(ti.CAfile, R_OK) != 0) ti.CAfile = NULL;
+  }
+  if (passphrase)
+    ti.passphrase = su_sprintf(autohome, "%s", passphrase);
+
+  SU_DEBUG_4(("%s(%p): tls_policy: %d, tls_verify: %d\n", __func__, (void *)pri, tls_policy, tls_verify));
+  SU_DEBUG_4(("%s(%p): tls_version: %d, tls_timeout: %d\n", __func__, (void *)pri, tls_version, tls_timeout));
+
+  ti.policy = tls_policy | (tls_verify ? TPTLS_VERIFY_ALL : 0);
+  ti.verify_depth = tls_depth;
+  ti.verify_date = tls_date;
+  if (tls_ciphers) ti.ciphers = su_strdup(autohome, tls_ciphers);
+  ti.version = tls_version;
+  ti.timeout = tls_timeout;
+  ti.sni = tls_sni ? 1 : 0;
+
+  /* A distinct identity for outbound (client) connections is optional.  Derive
+     it from the listener's settings so that ciphers, version and verify policy
+     are shared, then override the certificate, key and trust store.  Build it
+     before tls_init_master() below, because that mutates 'ti' by applying
+     defaults, and before su_home_zap() frees the strings. */
+  if (tls_client_certificate_file && tls_client_key_file) {
+    ti_client = ti;
+    ti_client.cert = su_sprintf(autohome, "%s", tls_client_certificate_file);
+    ti_client.key = su_sprintf(autohome, "%s", tls_client_key_file);
+    ti_client.passphrase = tls_client_passphrase ?
+      su_sprintf(autohome, "%s", tls_client_passphrase) : NULL;
+    ti_client.use_cert_chain = 1;
+    if (tls_client_ca_file) {
+      ti_client.CAfile = su_sprintf(autohome, "%s", tls_client_ca_file);
+      ti_client.CApath = NULL;
     }
+    have_client_identity = 1;
+
+    SU_DEBUG_9(("%s(%p): tls client cert file = %s\n",
+                __func__, (void *)pri, ti_client.cert));
+    if (access(ti_client.cert, R_OK) != 0) {
+      SU_DEBUG_1(("%s(%p): tls client cert = %s does not exist or could not be accessed\n",
+                  __func__, (void *)pri, ti_client.cert));
+    }
+    if (access(ti_client.key, R_OK) != 0) {
+      SU_DEBUG_1(("%s(%p): tls client key = %s does not exist or could not be accessed\n",
+                  __func__, (void *)pri, ti_client.key));
+    }
+    if (ti_client.CAfile && access(ti_client.CAfile, R_OK) != 0) {
+      SU_DEBUG_1(("%s(%p): tls client CAfile = %s does not exist or could not be accessed\n",
+                  __func__, (void *)pri, ti_client.CAfile));
+    }
+  }
+  else if (tls_client_certificate_file || tls_client_key_file) {
+    SU_DEBUG_1(("%s(%p): both TPTAG_TLS_CLIENT_CERTIFICATE_FILE and "
+                "TPTAG_TLS_CLIENT_CERTIFICATE_KEY_FILE are required to use a "
+                "distinct outbound identity; ignoring the one supplied\n",
+                __func__, (void *)pri));
+  }
+
+  tlspri->tlspri_master = tls_init_master(&ti);
+
+  /* When no client identity is configured, outbound connections share the
+     listener's context -- the historical behaviour. */
+  if (tlspri->tlspri_master && have_client_identity) {
+    tlspri->tlspri_client_master = tls_init_master(&ti_client);
+    if (!tlspri->tlspri_client_master) {
+      SU_DEBUG_1(("%s(%p): failed to initialize the outbound TLS identity\n",
+                  __func__, (void *)pri));
+      tport_tls_free(tlspri->tlspri_master), tlspri->tlspri_master = NULL;
+    }
+  }
+  else if (tlspri->tlspri_master) {
+    tlspri->tlspri_client_master = tlspri->tlspri_master;
   }
 
   su_home_zap(autohome);
 
   if (!tlspri->tlspri_master) {
-    /*
-    if (!path || ti.configured) {
-      SU_DEBUG_1(("tls_init_master: %s\n", strerror(errno)));
-    }
-    else {
-      SU_DEBUG_5(("tls_init_master: %s\n", strerror(errno)));
-    }
-    */
     return *return_culprit = "tls_init_master", -1;
   } else {
     char buf[TPORT_HOSTPORTSIZE];
@@ -273,9 +380,67 @@ static int tport_tls_init_master(tport_primary_t *pri,
   return 0;
 }
 
+/** Build new contexts for a primary; they are swapped in by
+ * tport_tls_reload_finish().
+ *
+ * @retval 1 prepared, 0 nothing to reload, -1 failed (nothing kept)
+ */
+int tport_tls_reload_prepare(tport_primary_t *pri)
+{
+  tport_tls_primary_t *tlspri = (tport_tls_primary_t *)pri;
+
+  if (!tlspri->tlspri_master)
+    return 0;
+
+  if (!(tlspri->tlspri_reload = tls_reload_prepare(tlspri->tlspri_master)))
+    return -1;
+
+  /* A client context that aliases the listener's is swapped along with it */
+  if (tlspri->tlspri_client_master != tlspri->tlspri_master &&
+      !(tlspri->tlspri_client_reload =
+	tls_reload_prepare(tlspri->tlspri_client_master))) {
+    tport_tls_free(tlspri->tlspri_reload), tlspri->tlspri_reload = NULL;
+    return -1;
+  }
+
+  return 1;
+}
+
+/** Swap in the contexts prepared for a primary, or drop them. */
+void tport_tls_reload_finish(tport_primary_t *pri, int commit)
+{
+  tport_tls_primary_t *tlspri = (tport_tls_primary_t *)pri;
+
+  if (tlspri->tlspri_reload) {
+    if (commit)
+      tls_reload_commit(tlspri->tlspri_master, tlspri->tlspri_reload);
+    else
+      tport_tls_free(tlspri->tlspri_reload);
+    tlspri->tlspri_reload = NULL;
+  }
+
+  if (tlspri->tlspri_client_reload) {
+    if (commit)
+      tls_reload_commit(tlspri->tlspri_client_master,
+			tlspri->tlspri_client_reload);
+    else
+      tport_tls_free(tlspri->tlspri_client_reload);
+    tlspri->tlspri_client_reload = NULL;
+  }
+}
+
 static void tport_tls_deinit_primary(tport_primary_t *pri)
 {
   tport_tls_primary_t *tlspri = (tport_tls_primary_t *)pri;
+
+  tport_tls_reload_finish(pri, 0);
+
+  /* Only a distinct client context needs freeing; when no outbound identity was
+     configured it aliases tlspri_master. */
+  if (tlspri->tlspri_client_master != tlspri->tlspri_master)
+    tport_tls_free(tlspri->tlspri_client_master);
+  tlspri->tlspri_client_master = NULL;
+
   tport_tls_free(tlspri->tlspri_master), tlspri->tlspri_master = NULL;
 }
 
@@ -285,7 +450,11 @@ static int tport_tls_init_secondary(tport_t *self, int socket, int accepted,
   tport_tls_primary_t *tlspri = (tport_tls_primary_t *)self->tp_pri;
   tport_tls_t *tlstp = (tport_tls_t *)self;
 
-  tls_t *master = tlspri->tlspri_master;
+  /* Inbound connections authenticate as the listener; outbound connections use
+     the client identity, which aliases the listener's context unless a distinct
+     one was configured.  This is what makes mutual TLS possible: the peer's
+     CertificateRequest is answered from this context. */
+  tls_t *master = accepted ? tlspri->tlspri_master : tlspri->tlspri_client_master;
 
   if (tport_tcp_init_secondary(self, socket, accepted, return_reason) < 0)
     return -1;
@@ -351,10 +520,21 @@ int tport_tls_events(tport_t *self, int events)
   int old_mask = tls_events(tlstp->tlstp_context, self->tp_events), mask;
   int ret, error = 0;
 
-  if (events & SU_WAIT_ERR)
+  SU_DEBUG_7(("%s(%p): events%s%s%s%s%s\n",
+	      __func__, (void *)self,
+	      events & SU_WAIT_IN ? " IN" : "",
+	      events & SU_WAIT_OUT ? " OUT" : "",
+	      events & SU_WAIT_HUP ? " HUP" : "",
+	      events & SU_WAIT_ERR ? " ERR" : "",
+	      self->tp_closed ? " (closed)" : ""));
+
+  if (events & SU_WAIT_ERR) {
+    SU_DEBUG_7(("%s(%p): handling SU_WAIT_ERR\n",  __func__, (void *)self));
     error = tport_error_event(self);
+  }
 
   if ((self->tp_events & SU_WAIT_OUT) && !self->tp_closed) {
+    SU_DEBUG_7(("%s(%p): handling SU_WAIT_OUT\n",  __func__, (void *)self));
     ret = tls_want_write(tlstp->tlstp_context, events);
     if (ret > 0)
       tport_send_event(self);
@@ -363,24 +543,33 @@ int tport_tls_events(tport_t *self, int events)
   }
 
   if ((self->tp_events & SU_WAIT_IN) && !self->tp_closed) {
+    SU_DEBUG_7(("%s(%p): handling SU_WAIT_IN\n",  __func__, (void *)self));
     for (;;) {
       ret = tls_want_read(tlstp->tlstp_context, events);
       if (ret > 1) {
-	tport_recv_event(self);
-	if ((events & SU_WAIT_HUP) && !self->tp_closed)
-	  continue;
+        tport_recv_event(self);
+        if ((events & SU_WAIT_HUP) && !self->tp_closed) {
+          continue;
+        }
       }
       break;
     }
 
     if (ret == 0) { 		/* End-of-stream */
-      if (self->tp_msg)
-	tport_recv_event(self);
+      SU_DEBUG_4(("%s(%p): end of stream\n",  __func__, (void *)self));
+      if (self->tp_msg) {
+        SU_DEBUG_4(("%s(%p): try to receive msg(%p)\n",  __func__, (void *)self, (void *)self->tp_msg));
+      	tport_recv_event(self);
+      }
+      SU_DEBUG_4(("%s(%p): shutting down tport\n",  __func__, (void *)self));
       tport_shutdown0(self, 2);
     }
 
-    if (ret < 0)
+    if (ret < 0) {
+      SU_DEBUG_4(("%s(%p): return from tls_want_read %u, calling tport_error_report with errno %u\n",  
+        __func__, (void *)self, ret, errno));
       tport_error_report(self, errno, NULL);
+    }
   }
 
   if ((events & SU_WAIT_HUP) && !self->tp_closed)
@@ -394,8 +583,11 @@ int tport_tls_events(tport_t *self, int events)
 
   events = self->tp_events;
   mask = tls_events(tlstp->tlstp_context, events);
-  if ((old_mask ^ mask) == 0)
+  if ((old_mask ^ mask) == 0) {
+    SU_DEBUG_7(("%s(%p): returning old mask(%u) mask(%u)\n",  
+        __func__, (void *)self, old_mask, mask));
     return 0;
+  }
 
   SU_DEBUG_7(("%s(%p): logical events%s%s real%s%s\n",
 	      "tport_tls_events", (void *)self,
@@ -446,13 +638,42 @@ int tport_tls_recv(tport_t *self)
     return -1;
   }
 
+  tls_buf = tls_read_buffer(tlstp->tlstp_context, N);
+
+  /* CRLF keepalive between messages (RFC 5626 section 4.4.1), as
+     tport_recv_stream() handles it for TCP */
+  if (self->tp_msg == NULL) {
+    for (i = 0; i < N && (tls_buf[i] == '\r' || tls_buf[i] == '\n'); i++)
+      ;
+
+    if (i > 0) {
+      self->tp_ping += (unsigned short)i;
+
+      if (self->tp_ping >= 4) {
+	self->tp_ping = 0;
+	if (self->tp_params->tpp_pong2ping && !tport_has_queued(self)) {
+	  SU_DEBUG_7(("%s(%p): sending PONG to " TPN_FORMAT "\n",
+		      __func__, (void *)self, TPN_ARGS(self->tp_name)));
+	  if (tls_pong(tlstp->tlstp_context) < 0)
+	    return -1;
+	  tport_tls_set_events(self);
+	}
+      }
+
+      if (i == N)		/* nothing but keepalive */
+	return tls_pending(tlstp->tlstp_context) ? 2 : 1;
+
+      tls_buf += i, N -= i;
+    }
+
+    self->tp_ping = 0;
+  }
+
   veclen = tport_recv_iovec(self, &self->tp_msg, iovec, N, 0);
   if (veclen < 0)
     return -1;
 
   msg = self->tp_msg;
-
-  tls_buf = tls_read_buffer(tlstp->tlstp_context, N);
 
   msg_set_address(msg, self->tp_addr, self->tp_addrlen);
 

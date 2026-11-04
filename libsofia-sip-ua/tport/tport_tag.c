@@ -87,6 +87,13 @@ tag_typedef_t tptag_fresh = BOOLTAG_TYPEDEF(fresh);
  * Bind server sockets (true by default, disable with TPTAG_SERVER(0)).
  *
  * Use with tport_tbind().
+ *
+ * @note Do not use TPTAG_SERVER(0) for UDP. A client-only UDP primary has
+ * no socket of its own, and since UDP is not connection-oriented it cannot
+ * open one per destination either, so it cannot send. To send UDP from an
+ * arbitrary port, bind a server primary on an ephemeral port ("*") instead,
+ * as nta does. TPTAG_SERVER(0) works for TCP, TLS and the other stream
+ * transports, which open a connection for each destination.
  */
 tag_typedef_t tptag_server = BOOLTAG_TYPEDEF(server);
 
@@ -270,6 +277,99 @@ tag_typedef_t tptag_sigcomp_lifetime = UINTTAG_TYPEDEF(sigcomp_lifetime);
  */
 tag_typedef_t tptag_certificate = STRTAG_TYPEDEF(certificate);
 
+
+
+/**@def TPTAG_TLS_CERTIFICATE_KEY_FILE(x)
+ *
+ * Path to the private key certificate file.
+ *
+ * Use with tport_tbind(), nua_create(), nta_agent_create(),
+ * nta_agent_add_tport(), nth_engine_create(), or initial nth_site_create().
+ */
+tag_typedef_t tptag_tls_certificate_key_file = STRTAG_TYPEDEF(tls_certificate_key_file);
+
+/**@def TPTAG_TLS_CERTIFICATE_FILE(x)
+ *
+ * Path to the public certificate file.
+ *
+ * Use with tport_tbind(), nua_create(), nta_agent_create(),
+ * nta_agent_add_tport(), nth_engine_create(), or initial nth_site_create().
+ */
+tag_typedef_t tptag_tls_certificate_file = STRTAG_TYPEDEF(tls_certificate_file);
+
+/**@def TPTAG_TLS_CERTIFICATE_CHAIN_FILE(x)
+ *
+ * Path to the root and intermediate certificates chain file.
+ *
+ * Use with tport_tbind(), nua_create(), nta_agent_create(),
+ * nta_agent_add_tport(), nth_engine_create(), or initial nth_site_create().
+ */
+tag_typedef_t tptag_tls_certificate_chain_file = STRTAG_TYPEDEF(tls_certificate_chain_file);
+
+/**@def TPTAG_TLS_CLIENT_CERTIFICATE_FILE(x)
+ *
+ * Path to the certificate presented on *outbound* TLS connections when the
+ * peer requests client authentication (mutual TLS).  Unlike
+ * TPTAG_TLS_CERTIFICATE_FILE, this file may contain the leaf certificate
+ * followed by any intermediates; the whole chain is sent.
+ *
+ * If this and TPTAG_TLS_CLIENT_CERTIFICATE_KEY_FILE are both omitted,
+ * outbound connections use the listener's certificate, as before.
+ *
+ * Use with tport_tbind(), nua_create(), nta_agent_create(),
+ * nta_agent_add_tport(), nth_engine_create(), or initial nth_site_create().
+ */
+tag_typedef_t tptag_tls_client_certificate_file = STRTAG_TYPEDEF(tls_client_certificate_file);
+
+/**@def TPTAG_TLS_CLIENT_CERTIFICATE_KEY_FILE(x)
+ *
+ * Path to the private key for TPTAG_TLS_CLIENT_CERTIFICATE_FILE.
+ *
+ * Use with tport_tbind(), nua_create(), nta_agent_create(),
+ * nta_agent_add_tport(), nth_engine_create(), or initial nth_site_create().
+ */
+tag_typedef_t tptag_tls_client_certificate_key_file = STRTAG_TYPEDEF(tls_client_certificate_key_file);
+
+/**@def TPTAG_TLS_CLIENT_PASSPHRASE(x)
+ *
+ * Passphrase protecting TPTAG_TLS_CLIENT_CERTIFICATE_KEY_FILE.
+ * tport_reload_tls_files() decrypts a renewed key with the same passphrase.
+ *
+ * Use with tport_tbind(), nua_create(), nta_agent_create(),
+ * nta_agent_add_tport(), nth_engine_create(), or initial nth_site_create().
+ */
+tag_typedef_t tptag_tls_client_passphrase = STRTAG_TYPEDEF(tls_client_passphrase);
+
+/**@def TPTAG_TLS_CLIENT_CA_FILE(x)
+ *
+ * PEM file of CAs trusted to have signed the *peer's server* certificate on
+ * outbound connections.  This is distinct from
+ * TPTAG_TLS_CERTIFICATE_CHAIN_FILE, which on the listener doubles as the set
+ * of CAs allowed to sign a client's certificate and is advertised in the TLS
+ * CertificateRequest.  Defaults to TPTAG_TLS_CERTIFICATE_CHAIN_FILE.
+ *
+ * Only consulted when the verify policy includes TPTLS_VERIFY_OUT.
+ *
+ * Use with tport_tbind(), nua_create(), nta_agent_create(),
+ * nta_agent_add_tport(), nth_engine_create(), or initial nth_site_create().
+ */
+tag_typedef_t tptag_tls_client_ca_file = STRTAG_TYPEDEF(tls_client_ca_file);
+
+/**@def TPTAG_TLS_SNI(x)
+ *
+ * Send the TLS server_name (SNI) extension on outbound connections, using the
+ * canonical name of the destination.  Non-zero (send SNI) by default.  Per RFC
+ * 6066 SNI is never sent when the destination is a bare IP address.
+ *
+ * Use with tport_tbind(), nua_create(), nta_agent_create(),
+ * nta_agent_add_tport(), nth_engine_create(), or initial nth_site_create().
+ */
+tag_typedef_t tptag_tls_sni = UINTTAG_TYPEDEF(tls_sni);
+
+
+
+
+
 /**@def TPTAG_COMPARTMENT(x)
  *
  * Pointer to SigComp compartment.
@@ -321,6 +421,9 @@ tag_typedef_t tptag_tls_verify_peer = UINTTAG_TYPEDEF(tls_verify_peer);
  *
  * Sets the passphrase password to be used by openSSL to encrypt/decrypt
  * private key files.
+ *
+ * tport_reload_tls_files() decrypts a renewed key with the same passphrase;
+ * it can only be changed by binding the transport again.
  *
  * @NEW_1_12_11.
  */

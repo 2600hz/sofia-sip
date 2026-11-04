@@ -111,6 +111,9 @@ int main(int argc, char *argv[])
   suite_add_tcase(suite, check_nta_client_2_0());
   suite_add_tcase(suite, check_nta_client_2_1());
   suite_add_tcase(suite, check_nta_client_2_2());
+  suite_add_tcase(suite, check_nta_drachtio_3_0());
+  suite_add_tcase(suite, check_nta_drachtio_3_1());
+  suite_add_tcase(suite, check_nta_drachtio_3_2());
 
   runner = srunner_create(suite);
 
@@ -217,7 +220,7 @@ s2_nta_vwait_for(enum wait_for wait_for0,
 	    goto next;
 	  break;
 	case wait_for_method:
-	  if ((sip_method_t)value != e->method)
+	  if ((sip_method_t)(intptr_t)value != e->method)
 	    goto next;
 	  break;
 	case wait_for_method_name:
@@ -225,7 +228,7 @@ s2_nta_vwait_for(enum wait_for wait_for0,
 	    goto next;
 	  break;
 	case wait_for_status:
-	  if ((int)value != e->status)
+	  if ((int)(intptr_t)value != e->status)
 	    goto next;
 	  break;
 	case wait_for_phrase:

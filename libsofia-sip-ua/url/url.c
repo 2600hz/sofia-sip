@@ -84,9 +84,9 @@
 #define IS_EXCLUDED(u, m32, m64, m96)			\
   (u <= ' '						\
    || u >= '\177'					\
-   || (u < 64 ? (m32 & (1 << (63 - u)))			\
-       : (u < 96 ? (m64 & (1 << (95 - u)))		\
-	  : /*u < 128*/ (m96 & (1 << (127 - u))))) != 0)
+   || (u < 64 ? (m32 & (1U << (63 - u)))			\
+       : (u < 96 ? (m64 & (1U << (95 - u)))		\
+	  : /*u < 128*/ (m96 & (1U << (127 - u))))) != 0)
 
 #define MASKS_WITH_RESERVED(reserved, m32, m64, m96)		\
   if (reserved == NULL) {					\
@@ -339,7 +339,8 @@ char *url_canonize(char *d, char const *s, size_t n,
 }
 
 #define SYN33(c) (1U << (c - 33))
-#define IS_SYN33(syn33, c) ((syn33 & (1U << (c - 33))) != 0)
+#define IS_SYN33(syn33, c) \
+  ((unsigned)((c) - 33) < 32 && (syn33 & (1U << ((c) - 33))) != 0)
 
 /** Canonize a URL component (with precomputed mask) */
 static
@@ -1330,8 +1331,9 @@ isize_t url_param(char const *params,
 	  value[0] = '\0';
 	return 1;
       }
-      if (p[tlen] != '=')
-	continue;
+      if (p[tlen] != '=') {
+	if (p[n]) continue; else break;
+      }
       flen = n - tlen - 1;
       if (flen >= (size_t)vlen)
 	return flen + 1;
@@ -1656,6 +1658,8 @@ int url_tel_cmp_numbers(char const *A, char const *B)
       if (a == '%' && IS_HEX(A[0]) && IS_HEX(A[1]))
 	a = (UNHEX(A[0]) << 4) | UNHEX(A[1]), A +=2;
     } while (a == ' ' || a == '-' || a == '.' || a == '(' || a == ')');
+    if (!a)
+      A--;			/* stay on the terminating NUL */
 
     if (isupper(a))
       a = tolower(a);
@@ -1665,6 +1669,8 @@ int url_tel_cmp_numbers(char const *A, char const *B)
       if (b == '%' && IS_HEX(B[0]) && IS_HEX(B[1]))
 	b = (UNHEX(B[0]) << 4) | UNHEX(B[1]), B +=2;
     } while (b == ' ' || b == '-' || b == '.' || b == '(' || b == ')');
+    if (!b)
+      B--;			/* stay on the terminating NUL */
 
     if (isupper(b))
       b = tolower(b);
@@ -1963,9 +1969,8 @@ void url_string_update(su_md5_t *md5, char const *s)
   if (n >= sizeof schema) {
     su_md5_update(md5, ":", 1);
   }
-  else if (n && s[n] == ':' ) {
-    at = url_canonize(schema, s, n, 0, "+");
-
+  else if (n && s[n] == ':' &&
+	   (at = url_canonize(schema, s, n, 0, "+"))) {
     type = url_get_type(schema, at - schema);
     su_md5_iupdate(md5, schema, at - schema);
 

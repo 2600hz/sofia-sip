@@ -2860,12 +2860,17 @@ sres_server_t *sres_next_server(sres_resolver_t *res,
 
   assert(res->res_servers && res->res_servers[i]);
 
+  /* Test for the SRES_TIME_MAX ("never") sentinel before adding a timeout:
+   * SRES_TIME_MAX + timeout overflows, and the compiler may then drop the
+   * sentinel check, so a server marked unusable would be revived forever
+   * and sres_send_dns_query() would loop without end. */
   for (j=0; j < N; j++) {
     dns = servers[j]; if (!dns) continue;
-    if (dns->dns_icmp + DNS_ICMP_TIMEOUT < now)
+    if (dns->dns_icmp != SRES_TIME_MAX &&
+	dns->dns_icmp < now - DNS_ICMP_TIMEOUT)
       dns->dns_icmp = 0;
-    if (dns->dns_error + DNS_ERROR_TIMEOUT < now &&
-	dns->dns_error != SRES_TIME_MAX)
+    if (dns->dns_error != SRES_TIME_MAX &&
+	dns->dns_error < now - DNS_ERROR_TIMEOUT)
       dns->dns_error = 0;
   }
 
@@ -3806,14 +3811,14 @@ sres_create_record(sres_resolver_t *res, sres_message_t *m, int nth, sres_record
   case sres_type_soa:
     sr = sres_init_rr_soa(cache, sr->sr_soa, m);
     break;
-  case sres_type_a:
-    sr = sres_init_rr_a(cache, sr->sr_a, m);
+  case sres_type_a:		/* decoded in place, sr stays sr0 */
+    sres_init_rr_a(cache, sr->sr_a, m);
     break;
   case sres_type_a6:
     sr = sres_init_rr_a6(cache, sr->sr_a6, m);
     break;
-  case sres_type_aaaa:
-    sr = sres_init_rr_aaaa(cache, sr->sr_aaaa, m);
+  case sres_type_aaaa:		/* decoded in place, sr stays sr0 */
+    sres_init_rr_aaaa(cache, sr->sr_aaaa, m);
     break;
   case sres_type_cname:
     sr = sres_init_rr_cname(cache, sr->sr_cname, m);
@@ -4237,7 +4242,8 @@ m_get_uint32(sres_message_t *m)
     return 0;
   }
 
-  return (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+    ((uint32_t)p[2] << 8) | p[3];
 }
 
 static

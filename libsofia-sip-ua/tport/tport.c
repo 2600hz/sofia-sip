@@ -146,6 +146,19 @@ RBTREE_BODIES(su_inline, tprb, tport_t,
 #pragma clang diagnostic pop
 #endif
 
+static int wssCount = 0;
+static int tcpCount = 0;
+void incrementSecondaryCount(tport_t* self) {
+  if (!self || !self->tp_name->tpn_proto) return;
+  if (self && 0 == strncmp(self->tp_name->tpn_proto, "ws", 2)) wssCount++;
+  else if (self && 0 == strcmp(self->tp_name->tpn_proto, "tcp")) tcpCount++;
+}
+void decrementSecondaryCount(tport_t* self) {
+  if (!self || !self->tp_name->tpn_proto) return;
+  if (self && 0 == strncmp(self->tp_name->tpn_proto, "ws", 2)) wssCount--;
+  else if (self && 0 == strcmp(self->tp_name->tpn_proto, "tcp")) tcpCount--;
+}
+
 static void tplist_insert(tport_t **list, tport_t *tp)
 {
   if (*list == NULL)
@@ -348,6 +361,83 @@ int tport_reload_tls(tport_t *self, char const *cert_dir)
   return reloaded;
 }
 
+static int tport_reload_prepare(tport_primary_t *pri)
+{
+  tport_vtable_t const *vtable = pri->pri_vtable;
+
+#if HAVE_TLS
+  if (vtable == &tport_tls_vtable || vtable == &tport_tls_client_vtable)
+    return tport_tls_reload_prepare(pri);
+#endif
+#if HAVE_SOFIA_NTH
+  if (vtable == &tport_wss_vtable || vtable == &tport_wss_client_vtable)
+    return tport_ws_reload_prepare(pri);
+#endif
+
+  return 0;
+}
+
+static void tport_reload_finish(tport_primary_t *pri, int commit)
+{
+  tport_vtable_t const *vtable = pri->pri_vtable;
+
+#if HAVE_TLS
+  if (vtable == &tport_tls_vtable || vtable == &tport_tls_client_vtable)
+    tport_tls_reload_finish(pri, commit);
+#endif
+#if HAVE_SOFIA_NTH
+  if (vtable == &tport_wss_vtable || vtable == &tport_wss_client_vtable)
+    tport_ws_reload_finish(pri, commit);
+#endif
+}
+
+/** Reload the certificates of all TLS and WSS primaries.
+ *
+ * Each primary rebuilds its context from the key, certificate and chain files
+ * it was created with, so a certificate renewed in place is picked up. Open
+ * connections keep the context they were set up with; only new connections
+ * see the new certificate. The reload is all or nothing: if the files of any
+ * primary, or of a distinct client identity, cannot be loaded, every primary
+ * keeps its old certificate. Call from the thread running the tport root.
+ *
+ * An encrypted key is decrypted with the passphrase given when the transport
+ * was bound, TPTAG_TLS_PASSPHRASE() or TPTAG_TLS_CLIENT_PASSPHRASE(); a
+ * reload cannot change it. A renewed key encrypted with another passphrase
+ * does not load, and the reload fails.
+ *
+ * @return the number of primaries reloaded, or -1 if any of them failed
+ */
+int tport_reload_tls_files(tport_t *self)
+{
+  tport_t *tp;
+  int reloaded = 0, failed = 0;
+
+  if (!self || !self->tp_master) {
+    errno = EINVAL;
+    return -1;
+  }
+
+  /* Build every new context first, and swap them in only if all load */
+  for (tp = tport_primaries(self); tp && !failed; tp = tport_next(tp)) {
+    int rv = tport_reload_prepare(tp->tp_pri);
+
+    if (rv < 0)
+      failed = 1;
+    else
+      reloaded += rv;
+  }
+
+  for (tp = tport_primaries(self); tp; tp = tport_next(tp))
+    tport_reload_finish(tp->tp_pri, !failed);
+
+  if (failed) {
+    errno = EIO;
+    return -1;
+  }
+
+  return reloaded;
+}
+
 /** Return true if transport is being updated. */
 int tport_is_updating(tport_t const *self)
 {
@@ -406,6 +496,24 @@ int tport_is_clear_to_send(tport_t const *self)
 int tport_has_queued(tport_t const *self)
 {
   return self && self->tp_queue && self->tp_queue[self->tp_qhead];
+}
+
+/** Flush queued messages  */
+int tport_flush_queued(tport_t const *self) 
+{
+    /* Zap the queued messages */
+  int num = 0 ;
+  if (tport_has_queued(self)) {
+    unsigned short i, N = self->tp_params->tpp_qsize;
+    for (i = 0; i < N; i++) {
+      if (self->tp_queue[i]) {
+        msg_ref_destroy(self->tp_queue[i]) ; 
+        self->tp_queue[i] = NULL;
+        num++;
+      }
+    }
+  }
+  return num;
 }
 
 /** MTU for transport  */
@@ -532,6 +640,22 @@ msg_t *tport_destroy_alloc(tp_stack_t *stack, int flags,
 
 /** Name for "any" transport. @internal */
 static char const tpn_any[] = "*";
+
+/** Does a primary transport's identity satisfy a requested one? @internal
+ *
+ * A request with no ident (or "*") matches any transport, which is what
+ * happens when TPTAG_IDENT is not used at all.  Otherwise the idents must be
+ * equal; a transport with no ident satisfies only a request with no ident.
+ */
+su_inline
+int tport_ident_matches(char const *ident, char const *transport_ident)
+{
+  /* NB: the parameter cannot be called tp_ident -- that is a macro for
+     tp_name->tpn_ident. */
+  if (ident == NULL || strcmp(ident, tpn_any) == 0)
+    return 1;
+  return transport_ident != NULL && strcmp(ident, transport_ident) == 0;
+}
 
 /** Create the master transport.
  *
@@ -953,14 +1077,13 @@ tport_t *tport_alloc_secondary(tport_primary_t *pri,
     if (pri->pri_vtable->vtp_init_secondary &&
 
 		pri->pri_vtable->vtp_init_secondary(self, socket, accepted, return_reason) < 0) {
+      if (pri->pri_vtable->vtp_deinit_secondary) {
+        pri->pri_vtable->vtp_deinit_secondary(self);
+      }
+      su_timer_destroy(self->tp_timer);
+      su_home_zap(self->tp_home);
 
-		if (pri->pri_vtable->vtp_deinit_secondary) {
-			pri->pri_vtable->vtp_deinit_secondary(self);
-		}
-		su_timer_destroy(self->tp_timer);
-		su_home_zap(self->tp_home);
-
-		return NULL;
+      return NULL;
     }
 
     /* Set IP TOS if it is set in primary */
@@ -971,7 +1094,6 @@ tport_t *tport_alloc_secondary(tport_primary_t *pri,
   else {
     *return_reason = "malloc";
   }
-
   return self;
 }
 
@@ -1137,6 +1259,9 @@ int tport_register_secondary(tport_t *self, su_wakeup_f wakeup, int events)
 
     tprb_append(&self->tp_pri->pri_open, self);
 
+    SU_DEBUG_4(("%s(%p): register secondary tport %p from " TPN_FORMAT ", count(wss) is %d, count(tcp) is %d\n", 
+      __func__, (void *)self->tp_pri, (void *)self, TPN_ARGS(self->tp_name), wssCount, tcpCount));
+
     return 0;
   }
 
@@ -1164,9 +1289,9 @@ void tport_zap_secondary(tport_t *self)
     su_timer_destroy(self->tp_timer), self->tp_timer = NULL;
 
   /* Do not deinit primary as secondary! */
-  if (tport_is_secondary(self) &&
-      self->tp_pri->pri_vtable->vtp_deinit_secondary)
+  if (tport_is_secondary(self) && self->tp_pri->pri_vtable->vtp_deinit_secondary) {
     self->tp_pri->pri_vtable->vtp_deinit_secondary(self);
+  }
 
   if (self->tp_msg) {
     msg_destroy(self->tp_msg), self->tp_msg = NULL;
@@ -1202,6 +1327,10 @@ void tport_zap_secondary(tport_t *self)
     su_close(self->tp_socket);
   self->tp_socket = INVALID_SOCKET;
 
+  decrementSecondaryCount(self);
+  SU_DEBUG_4(("%s(%p): zap tport %p from " TPN_FORMAT ", count(wss) is %d, count(tcp) is %d\n", 
+    __func__, (void *)self->tp_pri, (void *)self, TPN_ARGS(self->tp_name), wssCount, tcpCount));
+
   su_home_zap(self->tp_home);
 }
 
@@ -1209,10 +1338,14 @@ void tport_zap_secondary(tport_t *self)
 tport_t *tport_ref(tport_t *tp)
 {
   if (tp) {
-    if (tp->tp_refs >= 0)
+    if (tp->tp_refs >= 0) {
       tp->tp_refs++;
-    else if (tp->tp_refs == -1)
+    }
+    else if (tp->tp_refs == -1) {
       tp->tp_refs = 1;
+    }
+    SU_DEBUG_4(("%s(%p): refcount is now %ld\n", __func__, (void *)tp, tp->tp_refs));
+
   }
   return tp;
 }
@@ -1222,14 +1355,21 @@ void tport_unref(tport_t *tp)
 {
   if (tp == NULL || tp->tp_refs <= 0)
     return;
-  if (--tp->tp_refs > 0)
+
+  tp->tp_refs--;
+  SU_DEBUG_4(("%s(%p): refcount is now %ld\n", __func__, (void *)tp, tp->tp_refs));
+
+  if (tp->tp_refs > 0)
     return;
 
   if (!tport_is_secondary(tp))
     return;
 
-  if (tp->tp_params->tpp_idle == 0)
+  if (tp->tp_params->tpp_idle == 0) {
+    SU_DEBUG_4(("%s(%p): " TPN_FORMAT " refcount is 0 and its idle, so we can close it\n", 
+      __func__, (void *)tp, TPN_ARGS(tp->tp_name)));
     tport_close(tp);
+  }
 
   tport_set_secondary_timer(tp);
 }
@@ -2167,7 +2307,7 @@ int tport_addrinfo_copy(su_addrinfo_t *dst, void *addr, socklen_t addrlen,
  */
 void tport_close(tport_t *self)
 {
-  SU_DEBUG_5(("%s(%p): " TPN_FORMAT "\n",
+  SU_DEBUG_4(("%s(%p): " TPN_FORMAT "\n",
 	      __func__, (void *)self, TPN_ARGS(self->tp_name)));
 
   if (self->tp_refs == -1) {
@@ -2205,8 +2345,9 @@ void tport_close(tport_t *self)
   if (self->tp_queue) {
     unsigned short i, N = self->tp_params->tpp_qsize;
     for (i = 0; i < N; i++) {
-      if (self->tp_queue[i])
-	msg_ref_destroy(self->tp_queue[i]), self->tp_queue[i] = NULL;
+      if (self->tp_queue[i]) {
+        msg_ref_destroy(self->tp_queue[i]), self->tp_queue[i] = NULL;
+      }
     }
   }
 
@@ -2235,13 +2376,14 @@ int tport_shutdown(tport_t *self, int how)
 /** Internal shutdown function */
 int tport_shutdown0(tport_t *self, int how)
 {
-  SU_DEBUG_7(("%s(%p, %d)\n", __func__, (void *)self, how));
+  SU_DEBUG_4(("%s(%p, %d) " TPN_FORMAT "\n", __func__, (void *)self, how, TPN_ARGS(self->tp_name)));
 
   if (!tport_is_tcp(self) ||
       how < 0 || how >= 2 ||
       (how == 0 && self->tp_send_close) ||
       (how == 1 && self->tp_recv_close > 1)) {
     tport_close(self);
+    SU_DEBUG_4(("%s(%p): after tport_close refcount is now %ld\n", __func__, (void *)self, self->tp_refs));
     return 1;
   }
 
@@ -2250,11 +2392,14 @@ int tport_shutdown0(tport_t *self, int how)
   else
     shutdown(self->tp_socket, how);
 
+  SU_DEBUG_4(("%s(%p): after vtp_shutdown refcount is now %ld\n", __func__, (void *)self, self->tp_refs));
   if (how == 0) {
     self->tp_recv_close = 2;
     tport_set_events(self, 0, SU_WAIT_IN);
-    if (self->tp_params->tpp_sdwn_error && self->tp_pused)
+    if (self->tp_params->tpp_sdwn_error && self->tp_pused) {
       tport_error_report(self, -1, NULL);
+    }
+    SU_DEBUG_4(("%s(%p): after possibly reporting error refcount is now %ld\n", __func__, (void *)self, self->tp_refs));
   }
   else if (how == 1) {
     self->tp_send_close = 2;
@@ -2262,12 +2407,13 @@ int tport_shutdown0(tport_t *self, int how)
     if (tport_has_queued(self)) {
       unsigned short i, N = self->tp_params->tpp_qsize;
       for (i = 0; i < N; i++) {
-	if (self->tp_queue[i]) {
-	  tport_pending_errmsg(self, self->tp_queue[i], EPIPE);
-	  msg_ref_destroy(self->tp_queue[i]), self->tp_queue[i] = NULL;
-	}
+        if (self->tp_queue[i]) {
+          tport_pending_errmsg(self, self->tp_queue[i], EPIPE);
+          msg_ref_destroy(self->tp_queue[i]), self->tp_queue[i] = NULL;
+        }
       }
     }
+    SU_DEBUG_4(("%s(%p): after clearing queued messages refcount is now %ld\n", __func__, (void *)self, self->tp_refs));
   }
 
   return 0;
@@ -2496,6 +2642,8 @@ int tport_setname(tport_t *self,
     assert(ai->ai_family), assert(ai->ai_socktype), assert(ai->ai_protocol);
     memcpy(self->tp_addr, ai->ai_addr, selfai->ai_addrlen = ai->ai_addrlen);
   }
+
+  if (tport_is_secondary(self)) incrementSecondaryCount(self);
 
   return 0;
 }
@@ -2728,7 +2876,7 @@ int tport_accept(tport_primary_t *pri, int events)
       self->tp_conn_orient = 1;
       self->tp_is_connected = 1;
 
-      SU_DEBUG_5(("%s(%p): new connection from " TPN_FORMAT "\n",
+      SU_DEBUG_4(("%s(%p): new connection from " TPN_FORMAT "\n",
                   __func__,  (void *)self, TPN_ARGS(self->tp_name)));
 
       return 0;
@@ -2938,7 +3086,7 @@ int tport_continue(tport_t *self)
  */
 void tport_hup_event(tport_t *self)
 {
-  SU_DEBUG_7(("%s(%p)\n", __func__, (void *)self));
+  SU_DEBUG_4(("%s(%p) " TPN_FORMAT "\n", __func__, (void *)self, TPN_ARGS(self->tp_name)));
 
   if (self->tp_msg) {
     su_time_t now = su_now();
@@ -3012,9 +3160,13 @@ void tport_recv_event(tport_t *self)
 
   if (again == 0 && !tport_is_dgram(self)) {
     /* End of stream */
+    SU_DEBUG_4(("%s(%p): end of stream from " TPN_FORMAT " refcount is %ld\n",
+		  __func__, (void *)self, TPN_ARGS(self->tp_name), self->tp_refs));
+
     if (!self->tp_closed) {
       /* Don't shutdown completely if there are queued messages */
       tport_shutdown0(self, tport_has_queued(self) ? 0 : 2);
+      SU_DEBUG_4(("%s(%p): back from tport_shutdown0 refcount is now %ld\n", __func__, (void *)self, self->tp_refs));
     }
   }
 
@@ -3471,10 +3623,33 @@ tport_t *tport_tsend(tport_t *self,
     }
     resolved = 1;
 
-    self = tport_by_addrinfo(primary, msg_addrinfo(msg), tpn);
 
-    if (!self)
-      self = primary->pri_primary;
+    // DCH: iterate through all primaries with matching protocol
+    tport_t* secondary = NULL ;
+    tport_t* tp = tport_primaries( self ) ;
+    if (tp) {
+      do {
+        /* Only search primaries with matching protocol and identity.  The
+           identity check matters because a connection is bound to the
+           credentials of the primary that opened it -- for TLS, the certificate
+           presented to the peer.  Reusing a connection from a primary with a
+           different ident would silently authenticate as the wrong identity.
+           When no ident is requested (the common case) this matches as
+           before. */
+        if (su_casematch(tpn->tpn_proto, tp->tp_protoname) &&
+            tport_ident_matches(tpn->tpn_ident, tp->tp_ident)) {
+          secondary = tport_by_addrinfo((tport_primary_t *)tp, msg_addrinfo(msg), tpn);
+          if (secondary) break;
+        }
+      } while(NULL != (tp = tport_next(tp)));
+    }
+
+    if( secondary ) {
+      self = secondary ;
+    }
+    else {
+      self = primary->pri_primary;      
+    }
   }
 
   if (tport_is_primary(self)) {
@@ -3630,6 +3805,19 @@ int tport_send_msg(tport_t *self, msg_t *msg,
     return -1;
 
   n = (size_t)nerror;
+
+  /* EAGAIN on UDP: tport_vsend returns 0 when sendmsg returned EAGAIN.
+   * For connection-oriented transports, 0 bytes sent means queue the rest.
+   * For UDP (datagram), we can't partially send, so n==0 means the send
+   * failed transiently. Drop the message gracefully rather than treating
+   * it as a truncated send with EIO. */
+  if (n == 0 && !tport_is_connection_oriented(self)) {
+    SU_DEBUG_3(("tport_send_msg(%p): "
+                "UDP send buffer full (EAGAIN), message to %s/%s:%s dropped\n",
+                (void *)self, tpn->tpn_proto, tpn->tpn_host, tpn->tpn_port));
+    msg_set_errno(msg, EAGAIN);
+    return -1;
+  }
 
   self->tp_unsent = NULL, self->tp_unsentlen = 0;
 
@@ -4274,6 +4462,14 @@ int tport_error_event(tport_t *self)
 
 /** Mark message as waiting for a response.
  *
+ * If the transport fails while the message is pending, @a callback is
+ * called with @a client and @a msg.
+ *
+ * @note No reference to @a msg is taken. Call tport_release() before the
+ * message is destroyed: otherwise an error on the transport passes the
+ * destroyed message to @a callback. nta releases each pending request when
+ * its transaction gets a final response or is destroyed.
+ *
  * @return Positive integer, or -1 upon an error.
  */
 int tport_pend(tport_t *self,
@@ -4540,7 +4736,18 @@ tport_t *tport_by_protocol(tport_t const *self, char const *proto)
 
   return (tport_t *)self;
 }
-
+#ifdef SOFIA_TPORT_DEBUG_TRACE
+void tport_debug( tport_t const *tp ) {
+  tport_primary_t const *self = tp->tp_master->mr_primaries ;
+  int i = 0 ;
+  for (; self; self = self->pri_next, i++) {
+    tp = self->pri_primary;
+    SU_DEBUG_9(("tport_debug: loop %d \n", i));
+    SU_DEBUG_9(("tport_primary_by_name: tp %ld \n", (unsigned long) (void *)tp));
+    SU_DEBUG_9(("tport_primary_by_name: ai_family %d \n", tp->tp_addrinfo->ai_family));
+  }
+}
+#endif
 /** Get transport by protocol name. */
 tport_t *tport_primary_by_name(tport_t const *tp, tp_name_t const *tpn)
 {
@@ -4548,6 +4755,9 @@ tport_t *tport_primary_by_name(tport_t const *tp, tp_name_t const *tpn)
   char const *proto = tpn->tpn_proto;
   char const *comp = tpn->tpn_comp;
   int family = 0;
+  const tport_t* tport_default = NULL;
+  tport_t* tport_best_match = NULL;
+  int octet_count = 0;
 
   tport_primary_t const *self, *nocomp = NULL;
 
@@ -4571,21 +4781,27 @@ tport_t *tport_primary_by_name(tport_t const *tp, tp_name_t const *tpn)
     proto = NULL;
 
   if (!ident && !proto && !family && !comp)
-    return (tport_t *)self;		/* Anything goes */
+    return (tport_t *)self;   /* Anything goes */
 
   comp = tport_canonize_comp(comp);
 
   for (; self; self = self->pri_next) {
+    const tport_t* current = (tport_t *) self;
+    char szRemote[64];
+    char szLocal[64];
+
     tp = self->pri_primary;
 
-    if (ident && strcmp(ident, tp->tp_ident))
+    /* NB: not strcmp(ident, tp->tp_ident) -- tp_ident is NULL for any transport
+       bound without TPTAG_IDENT, which is the norm. */
+    if (!tport_ident_matches(ident, tp->tp_ident))
       continue;
     if (family) {
-      if (family == AF_INET && !tport_has_ip4(tp))
-	continue;
+      if (family == AF_INET && !tport_has_ip4(tp)) 
+  continue;
 #if SU_HAVE_IN6
       if (family == AF_INET6 && !tport_has_ip6(tp))
-	continue;
+  continue;
 #endif
     }
     if (proto && !su_casematch(proto, tp->tp_protoname))
@@ -4593,17 +4809,52 @@ tport_t *tport_primary_by_name(tport_t const *tp, tp_name_t const *tpn)
 
     if (comp && comp != tp->tp_name->tpn_comp) {
       if (tp->tp_name->tpn_comp == NULL && nocomp == NULL)
-	nocomp = self;
+  nocomp = self;
       continue;
     }
 
-    break;
+    //break;
+    if (!tport_default) tport_default = tp ;
+
+    strncpy(szRemote, tpn->tpn_host, sizeof(szRemote) - 1);
+    szRemote[sizeof(szRemote) - 1] = '\0';
+    strncpy(szLocal, current->tp_name->tpn_host, sizeof(szLocal) - 1);
+    szLocal[sizeof(szLocal) - 1] = '\0';
+
+    char *pLocal[4] = {0,0,0,0};
+    char *pRemote[4] = {0,0,0,0};
+
+    int i = 0;
+    char* rest = szLocal;
+    char* token ;
+    while (NULL != (token = strtok_r(rest, ".", &rest)) && i < 4) {
+       pLocal[i++] = token;
+    }
+
+    i = 0;
+    rest = szRemote;
+    while (NULL != (token = strtok_r(rest, ".", &rest)) && i < 4) {
+       pRemote[i++] = token;
+    }
+
+    int count = 0;
+    int j = 0;
+    for (j = 0; j < 4; j++) {
+      if (NULL == pLocal[j] || NULL == pRemote[j]) break;
+      if (0 != strcmp(pLocal[j], pRemote[j])) break;
+      count++;
+    }
+
+    if (count > octet_count) {
+      octet_count = count;
+      tport_best_match = (tport_t *) current;
+    }
   }
 
-  if (self)
-    return (tport_t *)self;
-  else
-    return (tport_t *)nocomp;
+  if (tport_best_match) return (tport_t *) tport_best_match;
+  if (tport_default) return (tport_t *) tport_default;
+
+  return (tport_t *)nocomp;
 }
 
 
@@ -4715,8 +4966,8 @@ tport_t *tport_by_name(tport_t const *self, tp_name_t const *tpn)
       if (resolved) {
 	if ((socklen_t)sub->tp_addrlen != sulen ||
 	    memcmp(sub->tp_addr, su, sulen)) {
-	  SU_DEBUG_7(("tport(%p): not found by name " TPN_FORMAT "\n",
-		      (void *)self, TPN_ARGS(tpn)));
+	  //SU_DEBUG_7(("tport(%p): not found by name " TPN_FORMAT "\n",
+		//      (void *)self, TPN_ARGS(tpn)));
 	  break;
 	}
 	SU_DEBUG_7(("tport(%p): found %p by name " TPN_FORMAT "\n",
@@ -4807,13 +5058,14 @@ tport_t *tport_by_addrinfo(tport_primary_t const *pri,
     break;
   }
 
-  if (sub)
-    SU_DEBUG_7(("%s(%p): found %p by name " TPN_FORMAT "\n",
+  if (sub) {
+    SU_DEBUG_9(("%s(%p): found %p by name " TPN_FORMAT "\n",
 		__func__, (void *)pri, (void *)sub, TPN_ARGS(tpn)));
-  else
-    SU_DEBUG_7(("%s(%p): not found by name " TPN_FORMAT "\n",
+  }
+  else {
+    SU_DEBUG_9(("%s(%p): not found by name " TPN_FORMAT "\n",
 		__func__, (void *)pri, TPN_ARGS(tpn)));
-
+  }
   return (tport_t *)sub;
 }
 

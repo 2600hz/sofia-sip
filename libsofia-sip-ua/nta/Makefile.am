@@ -30,8 +30,6 @@ dist_noinst_SCRIPTS =	run_test_nta_api run_test_nta
 
 TESTS =			run_check_nta run_test_nta_api run_test_nta
 
-TESTS_ENVIRONMENT =	$(SHELL)
-
 # ----------------------------------------------------------------------
 # Rules for building the targets
 
@@ -61,7 +59,11 @@ LDADD = 		libnta.la \
 			../msg/libmsg.la \
 			../bnf/libbnf.la \
 			../su/libsu.la \
-			${top_builddir}/s2check/libs2.a -lz
+			${top_builddir}/s2check/libs2.a
+
+if HAVE_ZLIB
+LDADD +=		-lz
+endif
 
 test_nta_LDFLAGS = 	-static
 
@@ -71,7 +73,8 @@ if HAVE_CHECK
 
 check_nta_SOURCES =	check_nta.c check_nta.h \
 			check_nta_api.c \
-			check_nta_client.c
+			check_nta_client.c \
+			check_nta_drachtio.c
 
 check_nta_LDADD = 	${LDADD} @CHECK_LIBS@
 

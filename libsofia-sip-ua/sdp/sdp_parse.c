@@ -1812,6 +1812,7 @@ static void parse_descs(sdp_parser_t *p,
       break;
      
     case 'k':
+      assert(m);
       parse_key(p, rest, &m->m_key);
       break;
 

@@ -41,6 +41,7 @@
 #include <sofia-sip/su_alloc.h>
 #include <sofia-sip/su_wait.h>
 #include <sofia-sip/su_string.h>
+#include <sofia-sip/hostdomain.h>
 
 #include <openssl/lhash.h>
 #include <openssl/bn.h>
@@ -114,7 +115,9 @@ struct tls_s {
 	       verify_subj_in:1,
 	       verify_subj_out:1,
 	       verify_date:1,
-               x509_verified:1;
+               x509_verified:1,
+               sni:1,
+               sni_sent:1;
 
   /* Receiving */
   int read_events;
@@ -125,14 +128,13 @@ struct tls_s {
   int   write_events;
   void *write_buffer;
   size_t write_buffer_len;
+  int   pong_pending;	/* CRLF pong OpenSSL has not finished writing */
 
   /* Host names */
   su_strlst_t *subjects;
 
-  /* tls_issues_t scalars needed to recreate SSL_CTX on cert reload */
-  int version;
-  unsigned timeout;
-  unsigned verify_depth;
+  /* Master only: the settings ctx was built from, to rebuild it on reload */
+  tls_issues_t *issues;
 };
 
 enum { tls_buffer_size = 16384 };
@@ -153,16 +155,101 @@ void tls_log_errors(unsigned level, char const *s, unsigned long e)
   if (s == NULL) s = "tls";
 
   for (; e != 0; e = ERR_get_error()) {
-    if (level <= tport_log->log_level) {
-      const char *error = ERR_lib_error_string(e);
-      const char *func = ERR_func_error_string(e);
-      const char *reason = ERR_reason_error_string(e);
+    /* NB: no manual 'level <= tport_log->log_level' test here.  su_llog() does
+       the filtering, and it correctly falls back to su_log_default's level when
+       tport_log was never explicitly set (log_init <= 1).  Testing the raw field
+       instead compared against 0 for any caller that sets only the default log
+       level -- which is what nta/nua callers do -- so every TLS error was
+       silently discarded. */
+    const char *error = ERR_lib_error_string(e);
+    const char *reason = ERR_reason_error_string(e);
 
-      su_llog(tport_log, level, "%s: %08lx:%s:%s:%s\n",
-	      s, e, error, func, reason);
-    }
+    su_llog(tport_log, level, "%s: %08lx:%s:%s\n",
+	    s, e, error ? error : "", reason ? reason : "");
   }
 }
+
+// Function to split mixed ciphers into TLS 1.2 and TLS 1.3 lists
+static void split_ciphers(const char *mixed_ciphers, char **tls12_list, char **tls13_list) {
+    // Buffers for the separated lists
+    size_t tls12_buf_size = 1024;
+    size_t tls13_buf_size = 1024;
+    *tls12_list = malloc(tls12_buf_size);
+    *tls13_list = malloc(tls13_buf_size);
+
+    if (!(*tls12_list) || !(*tls13_list)) {
+      SU_DEBUG_1(("Memory allocation (%s):\n", "failed"));
+      exit(1);
+    }
+
+    // Initialize buffers to empty strings
+    (*tls12_list)[0] = '\0';
+    (*tls13_list)[0] = '\0';
+
+    // Temporary SSL context to validate ciphers
+    SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+    if (!ctx) {
+        SU_DEBUG_1(("Failed to create (%s):\n", "SSL_CTX"));
+        exit(1);
+    }
+
+    // Tokenize the input cipher list
+    char *ciphers = strdup(mixed_ciphers);
+    char *cipher = strtok(ciphers, ":");
+
+    while (cipher) {
+        // Check if the cipher is valid for TLS 1.2
+        if (SSL_CTX_set_cipher_list(ctx, cipher)) {
+            // Add to the TLS 1.2 list
+            if (strlen(*tls12_list) + strlen(cipher) + 2 >= tls12_buf_size) {
+                tls12_buf_size *= 2;
+                *tls12_list = realloc(*tls12_list, tls12_buf_size);
+            }
+            strcat(*tls12_list, cipher);
+            strcat(*tls12_list, ":");
+        }
+
+        // Check if the cipher is valid for TLS 1.3
+        if (SSL_CTX_set_ciphersuites(ctx, cipher)) {
+            // Add to the TLS 1.3 list
+            if (strlen(*tls13_list) + strlen(cipher) + 2 >= tls13_buf_size) {
+                tls13_buf_size *= 2;
+                *tls13_list = realloc(*tls13_list, tls13_buf_size);
+            }
+            strcat(*tls13_list, cipher);
+            strcat(*tls13_list, ":");
+        }
+
+        cipher = strtok(NULL, ":");
+    }
+
+    // Remove trailing colons
+    if (strlen(*tls12_list) > 0) (*tls12_list)[strlen(*tls12_list) - 1] = '\0';
+    if (strlen(*tls13_list) > 0) (*tls13_list)[strlen(*tls13_list) - 1] = '\0';
+
+    // Cleanup
+    free(ciphers);
+    SSL_CTX_free(ctx);
+}
+
+static void print_tls12_cipher_list(SSL_CTX *ctx) {
+    const SSL_CIPHER *cipher;
+    STACK_OF(SSL_CIPHER) *ciphers;
+    int i;
+
+    ciphers = SSL_CTX_get_ciphers(ctx);
+    if (!ciphers) {
+        SU_DEBUG_1(("No ciphers available %s\n", ""));
+        return;
+    }
+
+    SU_DEBUG_5(("Configured TLS Ciphers (%s):\n", "tls connections"));
+    for (i = 0; i < sk_SSL_CIPHER_num(ciphers); i++) {
+        cipher = sk_SSL_CIPHER_value(ciphers, i);
+        SU_DEBUG_5(("  %s\n", SSL_CIPHER_get_name(cipher)));
+    }
+}
+
 
 /*
  * This callback hands back the password to be used during decryption.
@@ -273,7 +360,7 @@ void tls_init(void) {
 
 #ifndef OPENSSL_NO_EC
 static
-int tls_init_ecdh_curve(SSL_CTX *ctx)
+int tls_init_ecdh_curve(tls_t *tls)
 {
 #if OPENSSL_VERSION_NUMBER < 0x10002000
   EC_KEY *ecdh = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
@@ -282,15 +369,15 @@ int tls_init_ecdh_curve(SSL_CTX *ctx)
     errno = EIO;
     return -1;
   }
-  SSL_CTX_set_options(ctx, SSL_OP_SINGLE_ECDH_USE);
-  SSL_CTX_set_tmp_ecdh(ctx, ecdh);
+  SSL_CTX_set_options(tls->ctx, SSL_OP_SINGLE_ECDH_USE);
+  SSL_CTX_set_tmp_ecdh(tls->ctx, ecdh);
   EC_KEY_free(ecdh);
   return 0;
 #elif OPENSSL_VERSION_NUMBER < 0x10100000
-  if (!SSL_CTX_set_ecdh_auto(ctx, 1)) {
+  if (!SSL_CTX_set_ecdh_auto(tls->ctx, 1)) {
     return -1;
   }
-  SSL_CTX_set_options(ctx, SSL_OP_SINGLE_ECDH_USE);
+  SSL_CTX_set_options(tls->ctx, SSL_OP_SINGLE_ECDH_USE);
   return 0;
 #else
   return 0;
@@ -299,9 +386,9 @@ int tls_init_ecdh_curve(SSL_CTX *ctx)
 #endif
 
 static
-SSL_CTX *tls_create_ctx(tls_issues_t const *ti)
+int tls_init_context(tls_t *tls, tls_issues_t const *ti)
 {
-  SSL_CTX *ctx;
+  int verify;
   static int random_loaded;
 
   ONCE_INIT(tls_init_once);
@@ -313,9 +400,11 @@ SSL_CTX *tls_create_ctx(tls_issues_t const *ti)
 	!RAND_load_file(ti->randFile, 1024 * 1024)) {
       if (ti->configured > 1) {
 	SU_DEBUG_3(("%s: cannot open randFile %s\n",
-		   "tls_create_ctx", ti->randFile));
-	tls_log_errors(3, "tls_create_ctx", 0);
+		   "tls_init_context", ti->randFile));
+	tls_log_errors(3, "tls_init_context", 0);
       }
+      /* errno = EIO; */
+      /* return -1; */
     }
   }
 
@@ -324,84 +413,113 @@ SSL_CTX *tls_create_ctx(tls_issues_t const *ti)
   signal(SIGPIPE, SIG_IGN);
 #endif
 
-  if (!(ctx = SSL_CTX_new((SSL_METHOD*)SSLv23_method()))) {
-    tls_log_errors(1, "SSL_CTX_new() failed", 0);
-    errno = EIO;
-    return NULL;
-  }
-
+  if (tls->ctx == NULL)
+    if (!(tls->ctx = SSL_CTX_new((SSL_METHOD*)SSLv23_method()))) {
+      tls_log_errors(1, "SSL_CTX_new() failed", 0);
+      errno = EIO;
+      return -1;
+    }
   if (!(ti->version & TPTLS_VERSION_SSLv2))
-    SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv2);
+    SSL_CTX_set_options(tls->ctx, SSL_OP_NO_SSLv2);
   if (!(ti->version & TPTLS_VERSION_SSLv3))
-    SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv3);
+    SSL_CTX_set_options(tls->ctx, SSL_OP_NO_SSLv3);
   if (!(ti->version & TPTLS_VERSION_TLSv1))
-    SSL_CTX_set_options(ctx, SSL_OP_NO_TLSv1);
+    SSL_CTX_set_options(tls->ctx, SSL_OP_NO_TLSv1);
   if (!(ti->version & TPTLS_VERSION_TLSv1_1))
-    SSL_CTX_set_options(ctx, SSL_OP_NO_TLSv1_1);
+    SSL_CTX_set_options(tls->ctx, SSL_OP_NO_TLSv1_1);
   if (!(ti->version & TPTLS_VERSION_TLSv1_2))
-    SSL_CTX_set_options(ctx, SSL_OP_NO_TLSv1_2);
-  SSL_CTX_sess_set_remove_cb(ctx, NULL);
-  SSL_CTX_set_timeout(ctx, ti->timeout);
+    SSL_CTX_set_options(tls->ctx, SSL_OP_NO_TLSv1_2);
+  SSL_CTX_sess_set_remove_cb(tls->ctx, NULL);
+  SSL_CTX_set_timeout(tls->ctx, ti->timeout);
   /* CRIME (CVE-2012-4929) mitigation */
-  SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
+  SSL_CTX_set_options(tls->ctx, SSL_OP_NO_COMPRESSION);
 
   /* Set callback if we have a passphrase */
   if (ti->passphrase != NULL) {
-    SSL_CTX_set_default_passwd_cb(ctx, passwd_cb);
-    SSL_CTX_set_default_passwd_cb_userdata(ctx, (void *)ti);
+    SSL_CTX_set_default_passwd_cb(tls->ctx, passwd_cb);
+    SSL_CTX_set_default_passwd_cb_userdata(tls->ctx, (void *)ti);
   }
 
-  if (!SSL_CTX_use_certificate_file(ctx,
-				    ti->cert,
-				    SSL_FILETYPE_PEM)) {
+  /* The client (outbound) context loads the certificate with
+     SSL_CTX_use_certificate_chain_file() so that any intermediates present in
+     the file are sent as well -- a certificate issued to us by a peer's
+     private CA usually needs them.  The listener keeps the historical
+     single-certificate load so that what it puts on the wire does not
+     change. */
+  if (!(ti->use_cert_chain
+	? SSL_CTX_use_certificate_chain_file(tls->ctx, ti->cert)
+	: SSL_CTX_use_certificate_file(tls->ctx,
+				       ti->cert,
+				       SSL_FILETYPE_PEM))) {
     if (ti->configured > 0) {
       SU_DEBUG_1(("%s: invalid local certificate: %s\n",
-		 "tls_create_ctx", ti->cert));
-      tls_log_errors(3, "tls_create_ctx", 0);
+		 "tls_init_context", ti->cert));
+      tls_log_errors(3, "tls_init_context", 0);
 #if require_client_certificate
       errno = EIO;
-      goto fail;
+      return -1;
 #endif
     }
   }
 
-  if (!SSL_CTX_use_PrivateKey_file(ctx,
+  if (!SSL_CTX_use_PrivateKey_file(tls->ctx,
                                    ti->key,
                                    SSL_FILETYPE_PEM)) {
     if (ti->configured > 0) {
       SU_DEBUG_1(("%s: invalid private key: %s\n",
-		 "tls_create_ctx", ti->key));
-      tls_log_errors(3, "tls_create_ctx(key)", 0);
+		 "tls_init_context", ti->key));
+      tls_log_errors(3, "tls_init_context(key)", 0);
 #if require_client_certificate
       errno = EIO;
-      goto fail;
+      return -1;
 #endif
     }
   }
 
-  if (!SSL_CTX_check_private_key(ctx)) {
+  if (!SSL_CTX_check_private_key(tls->ctx)) {
     if (ti->configured > 0) {
       SU_DEBUG_1(("%s: private key does not match the certificate public key\n",
-		  "tls_create_ctx"));
+		  "tls_init_context"));
     }
 #if require_client_certificate
     errno = EIO;
-    goto fail;
+    return -1;
 #endif
 #ifndef OPENSSL_NO_DH
   } else {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    EVP_PKEY *pkey = NULL;
+    BIO *bio = BIO_new_file(ti->key, "r");
+    if (bio != NULL) {
+      pkey = PEM_read_bio_Parameters(bio, NULL);
+      if (pkey != NULL) {
+        if (!SSL_CTX_set0_tmp_dh_pkey(tls->ctx, pkey)) {
+          SU_DEBUG_1(("%s: invalid DH parameters (PFS) because %s: %s\n",
+                      "tls_init_context",
+                      ERR_reason_error_string(ERR_get_error()),
+                      ti->key));
+          EVP_PKEY_free(pkey);
+        } else {
+          long options = SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_SINGLE_DH_USE;
+          SSL_CTX_set_options(tls->ctx, options);
+          SU_DEBUG_3(("%s\n", "tls: initialized DHE"));
+        }
+      }
+      BIO_free(bio);
+    }
+#else
     BIO *bio = BIO_new_file(ti->key, "r");
     if (bio != NULL) {
       DH *dh = PEM_read_bio_DHparams(bio, NULL, NULL, NULL);
       if (dh != NULL) {
-        if (!SSL_CTX_set_tmp_dh(ctx, dh)) {
+        if (!SSL_CTX_set_tmp_dh(tls->ctx, dh)) {
           SU_DEBUG_1(("%s: invalid DH parameters (PFS) because %s: %s\n",
-                      "tls_create_ctx",
+                      "tls_init_context",
                       ERR_reason_error_string(ERR_get_error()),
                       ti->key));
         } else {
           long options = SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_SINGLE_DH_USE;
-          SSL_CTX_set_options(ctx, options);
+          SSL_CTX_set_options(tls->ctx, options);
           SU_DEBUG_3(("%s\n", "tls: initialized DHE"));
         }
         DH_free(dh);
@@ -409,75 +527,19 @@ SSL_CTX *tls_create_ctx(tls_issues_t const *ti)
       BIO_free(bio);
     }
 #endif
+#endif
   }
 
-  if (!SSL_CTX_load_verify_locations(ctx,
+  if (!SSL_CTX_load_verify_locations(tls->ctx,
                                      ti->CAfile,
                                      ti->CApath)) {
     SU_DEBUG_1(("%s: error loading CA list: %s\n",
-		 "tls_create_ctx", ti->CAfile));
+		 "tls_init_context", ti->CAfile));
     if (ti->configured > 0)
-      tls_log_errors(3, "tls_create_ctx(CA)", 0);
+      tls_log_errors(3, "tls_init_context(CA)", 0);
     errno = EIO;
-    goto fail;
-  }
-
-#ifndef OPENSSL_NO_EC
-  if (tls_init_ecdh_curve(ctx) == 0) {
-    SU_DEBUG_3(("%s\n", "tls: initialized ECDH"));
-  } else {
-    SU_DEBUG_3(("%s\n", "tls: failed to initialize ECDH"));
-  }
-#endif
-
-  if (!SSL_CTX_set_cipher_list(ctx, ti->ciphers)) {
-    SU_DEBUG_1(("%s: error setting cipher list\n", "tls_create_ctx"));
-    tls_log_errors(3, "tls_create_ctx", 0);
-    errno = EIO;
-    goto fail;
-  }
-
-  {
-    int verify;
-    if (ti->policy & 0x1)
-      verify = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
-    else
-      verify = SSL_VERIFY_NONE;
-    SSL_CTX_set_verify_depth(ctx, ti->verify_depth);
-    SSL_CTX_set_verify(ctx, verify, tls_verify_cb);
-  }
-
-  {
-    unsigned char sessionId[32] = "sofia/tls";
-    RAND_bytes(sessionId, sizeof(sessionId));
-    if (!SSL_CTX_set_session_id_context(ctx, (void *)sessionId, sizeof(sessionId))) {
-      tls_log_errors(3, "tls_create_ctx", 0);
-    }
-  }
-
-  if (ti->CAfile != NULL) {
-    SSL_CTX_set_client_CA_list(ctx, SSL_load_client_CA_file(ti->CAfile));
-#if OPENSSL_VERSION_NUMBER >= 0x10100000
-    if (SSL_CTX_get_client_CA_list(ctx) == NULL)
-#else
-    if (ctx->client_CA == NULL)
-#endif
-      tls_log_errors(3, "tls_create_ctx", 0);
-  }
-
-  return ctx;
-
- fail:
-  SSL_CTX_free(ctx);
-  return NULL;
-}
-
-static
-int tls_init_context(tls_t *tls, tls_issues_t const *ti)
-{
-  tls->ctx = tls_create_ctx(ti);
-  if (!tls->ctx)
     return -1;
+  }
 
   /* corresponds to (enum tport_tls_verify_policy) */
   tls->verify_incoming = (ti->policy & 0x1) ? 1 : 0;
@@ -485,10 +547,65 @@ int tls_init_context(tls_t *tls, tls_issues_t const *ti)
   tls->verify_subj_in  = (ti->policy & 0x4) ? tls->verify_incoming : 0;
   tls->verify_subj_out = (ti->policy & 0x8) ? tls->verify_outgoing : 0;
   tls->verify_date     = (ti->verify_date)  ? 1 : 0;
+  tls->sni             = (ti->sni)          ? 1 : 0;
 
-  tls->version      = ti->version;
-  tls->timeout      = ti->timeout;
-  tls->verify_depth = ti->verify_depth;
+  SU_DEBUG_4(("%s: tls->verify_incoming: %d\n", __func__, tls->verify_incoming));
+
+  if (tls->verify_incoming)
+    verify = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+  else
+    verify = SSL_VERIFY_NONE;
+
+  SSL_CTX_set_verify_depth(tls->ctx, ti->verify_depth);
+  SSL_CTX_set_verify(tls->ctx, verify, tls_verify_cb);
+#ifndef OPENSSL_NO_EC
+  /* NB: this used to be guarded by (tls->accept == 0), but a master context
+     always has accept == 0, so the curve was never actually initialized -- we
+     only logged that it had been. */
+  if (tls_init_ecdh_curve(tls) == 0) {
+    SU_DEBUG_3(("%s\n", "tls: initialized ECDH"));
+  } else {
+    SU_DEBUG_3(("%s\n", "tls: failed to initialize ECDH"));
+  }
+#endif
+  if (0 == strcmp(ti->ciphers, "!eNULL:!aNULL:!EXP:!LOW:!MD5:ALL:@STRENGTH")) {
+    /* default ciphers */
+    if (!SSL_CTX_set_cipher_list(tls->ctx, ti->ciphers)) {
+      tls_log_errors(3, "tls_init_context", 0);
+      errno = EIO;
+      return -1;
+    }
+  }
+  else {
+    char *tls12_list = NULL;
+    char *tls13_list = NULL;
+ 
+    split_ciphers(ti->ciphers, &tls12_list, &tls13_list);
+    SU_DEBUG_1(("Enabling TLS 1.2 and earlier ciphers: %s\n", tls12_list));
+    SU_DEBUG_1(("Enabling TLS 1.3 ciphers:             %s\n", tls13_list));
+    if (tls12_list && strlen(tls12_list) > 0) {
+      if (!SSL_CTX_set_cipher_list(tls->ctx, tls12_list)) {
+        tls_log_errors(3, "tport_ws_init_primary_secure - failed initializing TLS 1.2 cipher list", 0);
+        free(tls12_list);
+        free(tls13_list);
+        errno = EIO;
+        return -1;
+      }
+    }
+    if (tls13_list && strlen(tls13_list) > 0) {
+      if (!SSL_CTX_set_ciphersuites(tls->ctx, tls13_list)) {
+        tls_log_errors(3, "tport_ws_init_primary_secure - failed initializing TLS 1.3 cipher list", 0);
+        free(tls12_list);
+        free(tls13_list);
+        errno = EIO;
+        return -1;
+      }
+    }
+    if (tls12_list) free(tls12_list);
+    if (tls13_list) free(tls13_list);
+  }
+
+  print_tls12_cipher_list(tls->ctx);
 
   return 0;
 }
@@ -513,7 +630,8 @@ void tport_tls_free(tls_t *tls)
     SSL_free(tls->con), tls->con = NULL;
   }
 
-  if (tls->ctx != NULL && tls->type != tls_slave) {
+  /* A slave holds its own reference too, see tls_init_secondary() */
+  if (tls->ctx != NULL) {
     SSL_CTX_free(tls->ctx);
   }
 
@@ -530,16 +648,72 @@ int tls_get_socket(tls_t *tls)
   return sock;
 }
 
+static
+tls_issues_t *tls_issues_dup(su_home_t *home, tls_issues_t const *ti)
+{
+  tls_issues_t *copy = su_alloc(home, sizeof *copy);
+
+  if (!copy)
+    return NULL;
+
+  *copy = *ti;
+  copy->cert = su_strdup(home, ti->cert);
+  copy->key = su_strdup(home, ti->key);
+  copy->passphrase = su_strdup(home, ti->passphrase);
+  copy->randFile = su_strdup(home, ti->randFile);
+  copy->CAfile = su_strdup(home, ti->CAfile);
+  copy->CApath = su_strdup(home, ti->CApath);
+  copy->ciphers = su_strdup(home, ti->ciphers);
+
+  return copy;
+}
+
+static
+int tls_init_master_context(tls_t *tls, tls_issues_t const *ti)
+{
+  /* Default id in case RAND fails */
+  unsigned char sessionId[32] = "sofia/tls";
+
+  if (tls_init_context(tls, ti) < 0)
+    return -1;
+
+  RAND_bytes(sessionId, sizeof(sessionId));
+
+  if (!SSL_CTX_set_session_id_context(tls->ctx,
+                                 (void*) sessionId,
+				 sizeof(sessionId))) {
+    tls_log_errors(3, "tls_init_master", 0);
+  }
+
+  if (ti->CAfile != NULL) {
+    SSL_CTX_set_client_CA_list(tls->ctx,
+                               SSL_load_client_CA_file(ti->CAfile));
+#if OPENSSL_VERSION_NUMBER >= 0x10100000
+	if (SSL_CTX_get_client_CA_list(tls->ctx) == NULL)
+#else
+	if (tls->ctx->client_CA == NULL)
+#endif
+      tls_log_errors(3, "tls_init_master", 0);
+  }
+
+  return 0;
+}
+
 tls_t *tls_init_master(tls_issues_t *ti)
 {
   tls_t *tls;
+
+#if HAVE_SIGPIPE
+  signal(SIGPIPE, SIG_IGN);  /* Ignore spurios SIGPIPE from OpenSSL */
+#endif
 
   tls_set_default(ti);
 
   if (!(tls = tls_create(tls_master)))
     return NULL;
 
-  if (tls_init_context(tls, ti) < 0) {
+  if (!(tls->issues = tls_issues_dup(tls->home, ti)) ||
+      tls_init_master_context(tls, tls->issues) < 0) {
     int err = errno;
     tport_tls_free(tls);
     errno = err;
@@ -562,40 +736,106 @@ tls_t *tls_init_master(tls_issues_t *ti)
   return tls;
 }
 
+/** Build a new context for a master from the files it was created with.
+ *
+ * Nothing changes until tls_reload_commit(); tport_tls_free() the result to drop
+ * it instead.
+ *
+ * @return the new context, or NULL if the files do not yield a certificate
+ * with a matching key
+ */
+tls_t *tls_reload_prepare(tls_t *master)
+{
+  tls_t *fresh;
+
+  if (!master || master->type != tls_master || !master->issues) {
+    errno = EINVAL;
+    return NULL;
+  }
+
+  if (!(fresh = tls_create(tls_master)))
+    return NULL;
+
+  if (tls_init_master_context(fresh, master->issues) < 0 ||
+      !SSL_CTX_get0_certificate(fresh->ctx) ||
+      !SSL_CTX_check_private_key(fresh->ctx)) {
+    SU_DEBUG_1(("%s: cannot load certificate %s with key %s, keeping the old one\n",
+		__func__, master->issues->cert, master->issues->key));
+    tls_log_errors(1, __func__, 0);
+    tport_tls_free(fresh);
+    errno = EIO;
+    return NULL;
+  }
+
+  return fresh;
+}
+
+/** Swap in a context from tls_reload_prepare(), and free what is left.
+ *
+ * Connections opened before keep the old context (each holds a reference),
+ * so only connections set up afterwards present the new certificate.
+ */
+void tls_reload_commit(tls_t *master, tls_t *fresh)
+{
+  SSL_CTX *old = master->ctx;
+
+  master->ctx = fresh->ctx, fresh->ctx = old;
+  tport_tls_free(fresh);
+
+  SU_DEBUG_3(("%s: reloaded certificate %s\n", __func__, master->issues->cert));
+}
+
+/** Rebuild a master's context from other certificate files.
+ *
+ * This is the tport_reload_tls() variant: @a ti gives the files found in a
+ * certificate directory (cert, key, CAfile, CApath, randFile); every other
+ * setting stays as the master was configured. The new files replace the old
+ * ones, so a later tls_reload_prepare() reads them again.
+ *
+ * @retval 0 the new certificate is in use
+ * @retval -1 the files do not yield a certificate with a matching key; the
+ * master keeps its old context
+ */
 int tls_reload_cert(tls_t *tls, tls_issues_t *ti)
 {
-  SSL_CTX *new_ctx, *old_ctx;
+  tls_issues_t files[1];
+  tls_issues_t *issues;
+  tls_t *fresh;
 
-  if (!tls || tls->type != tls_master || !tls->ctx) {
-    SU_DEBUG_1(("tls_reload_cert: invalid master context\n" VA_NONE));
+  if (!tls || tls->type != tls_master || !tls->ctx || !tls->issues || !ti) {
+    SU_DEBUG_1(("%s: invalid master context\n", __func__));
     return -1;
   }
 
-  /* These settings don't change without profile restart,
-   * caller provides only file paths, fill in the rest from master */
-  ti->version      = tls->version;
-  ti->timeout      = tls->timeout;
-  ti->verify_depth = tls->verify_depth;
-  ti->policy       = (tls->verify_incoming ? 0x1 : 0)
-                   | (tls->verify_outgoing ? 0x2 : 0)
-                   | (tls->verify_subj_in  ? 0x4 : 0)
-                   | (tls->verify_subj_out ? 0x8 : 0);
-  ti->verify_date  = tls->verify_date;
+  *files = *tls->issues;
+  files->cert = ti->cert;
+  files->key = ti->key;
+  files->CAfile = ti->CAfile;
+  files->CApath = ti->CApath;
+  files->randFile = ti->randFile;
+  files->configured = ti->configured;
+  tls_set_default(files);
 
-  tls_set_default(ti);
+  /* In the master's home: the context keeps a pointer to it (passphrase) */
+  if (!(issues = tls_issues_dup(tls->home, files)))
+    return -1;
 
-  new_ctx = tls_create_ctx(ti);
-  if (!new_ctx) {
-    SU_DEBUG_1(("tls_reload_cert: failed to create new context\n" VA_NONE));
+  if (!(fresh = tls_create(tls_master)))
+    return -1;
+
+  if (tls_init_master_context(fresh, issues) < 0 ||
+      !SSL_CTX_get0_certificate(fresh->ctx) ||
+      !SSL_CTX_check_private_key(fresh->ctx)) {
+    SU_DEBUG_1(("%s: cannot load certificate %s with key %s, keeping the old one\n",
+		__func__, issues->cert, issues->key));
+    tls_log_errors(1, __func__, 0);
+    tport_tls_free(fresh);
     return -1;
   }
 
-  /* Swap - existing SSL connections hold refs to old ctx */
-  old_ctx = tls->ctx;
-  tls->ctx = new_ctx;
-  SSL_CTX_free(old_ctx);
+  tls->issues = issues;
+  tls_reload_commit(tls, fresh);
 
-  SU_DEBUG_3(("tls_reload_cert: certificates reloaded successfully\n" VA_NONE));
   return 0;
 }
 
@@ -612,12 +852,16 @@ tls_t *tls_init_secondary(tls_t *master, int sock, int accept)
     tls->verify_subj_in  = master->verify_subj_in;
     tls->verify_date     = master->verify_date;
     tls->x509_verified   = master->x509_verified;
+    tls->sni             = master->sni;
 
     if (!(tls->read_buffer = su_alloc(tls->home, tls_buffer_size)))
       su_home_unref(tls->home), tls = NULL;
   }
   if (!tls)
     return tls;
+
+  /* Own reference, so the master can swap its context on reload */
+  SSL_CTX_up_ref(tls->ctx);
 
   assert(sock != -1);
 
@@ -673,12 +917,18 @@ int tls_post_connection_check(tport_t *self, tls_t *tls)
   if (!cert) {
     SU_DEBUG_7(("%s(%p): Peer did not provide X.509 Certificate.\n", 
 				__func__, (void *) self));
-    if (self->tp_accepted && tls->verify_incoming)
+    if (self->tp_accepted && tls->verify_incoming) {
+      SU_DEBUG_4(("%s(%p): returning X509_V_ERR_CERT_UNTRUSTED for incoming connection\n", __func__, (void*)self));
       return X509_V_ERR_CERT_UNTRUSTED;
-    else if (!self->tp_accepted && tls->verify_outgoing)
+    }
+    else if (!self->tp_accepted && tls->verify_outgoing) {
+      SU_DEBUG_4(("%s(%p): returning X509_V_ERR_CERT_UNTRUSTED for outgoing connection\n", __func__, (void*)self));
       return X509_V_ERR_CERT_UNTRUSTED;
-    else 
+    }
+    else {
+      SU_DEBUG_4(("%s(%p): returning X509_V_OK\n", __func__, (void*)self));
       return X509_V_OK;
+    }
   }
 
   tls->subjects = su_strlst_create(tls->home);
@@ -836,7 +1086,13 @@ int tls_error(tls_t *tls, int ret, char const *who,
     return -1;
 
   default:
-    tls_log_errors(1, who, err);
+    /* NB: 0, not err -- tls_log_errors() expects an OpenSSL ERR code and drains
+       the error queue when passed 0.  'err' is an SSL_get_error() code, which
+       would be decoded as a nonsense ERR value and lose the real reason.  That
+       reason matters: with TLS 1.3 a peer's rejection of our client certificate
+       arrives as a post-handshake alert, so this is the only place it is
+       visible. */
+    tls_log_errors(1, who, 0);
     errno = EIO;
     return -1;
   }
@@ -873,8 +1129,10 @@ ssize_t tls_read(tls_t *tls)
   tls->read_events = SU_WAIT_IN;
 
   ret = SSL_read(tls->con, tls->read_buffer, tls_buffer_size);
-  if (ret <= 0)
+  if (ret <= 0) {
+    SU_DEBUG_4(("%s: SSL_read failed with %d\n",  __func__, (int) ret));
     return tls_error(tls, ret, "tls_read: SSL_read", NULL, 0);
+  }
 
   return (ssize_t)(tls->read_buffer_len = ret);
 }
@@ -917,6 +1175,60 @@ int tls_want_read(tls_t *tls, int events)
   return 1;
 }
 
+static char const tls_pong_crlf[2] = { '\r', '\n' };
+
+/* Finish writing a pong. OpenSSL requires a write that would block to be
+ * repeated with the same data before anything else is written.
+ *
+ * @retval 1 written, or none pending
+ * @retval 0 would block (errno is EAGAIN)
+ * @retval -1 error
+ */
+static int tls_finish_pong(tls_t *tls)
+{
+  int ret, err;
+
+  if (!tls->pong_pending)
+    return 1;
+
+  ret = SSL_write(tls->con, tls_pong_crlf, sizeof tls_pong_crlf);
+  if (ret > 0) {
+    tls->pong_pending = 0;
+    tls->write_events = 0;
+    return 1;
+  }
+
+  err = SSL_get_error(tls->con, ret);
+  if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) {
+    tls->write_events = err == SSL_ERROR_WANT_WRITE ? SU_WAIT_OUT : SU_WAIT_IN;
+    errno = EAGAIN;
+    return 0;
+  }
+
+  tls->pong_pending = 0;
+  tls_log_errors(3, "tls_pong", 0);
+  errno = EIO;
+  return -1;
+}
+
+/** Send a CRLF keepalive pong (RFC 5626 section 4.4.1).
+ *
+ * Best effort: skipped while a message is being written. If OpenSSL cannot
+ * write it now, it is finished before the next message.
+ *
+ * @retval 0 sent, pending or skipped
+ * @retval -1 error
+ */
+int tls_pong(tls_t *tls)
+{
+  if (tls == NULL || tls->write_buffer || tls->pong_pending)
+    return 0;
+
+  tls->pong_pending = 1;
+
+  return tls_finish_pong(tls) < 0 ? -1 : 0;
+}
+
 ssize_t tls_write(tls_t *tls, void *buf, size_t size)
 {
   ssize_t ret;
@@ -930,6 +1242,10 @@ ssize_t tls_write(tls_t *tls, void *buf, size_t size)
     errno = EINVAL;
     return -1;
   }
+
+  /* A pong not yet written goes first */
+  if (tls->pong_pending && tls_finish_pong(tls) <= 0)
+    return -1;
 
   if (tls->write_buffer) {
     assert(buf == tls->write_buffer);
@@ -965,6 +1281,11 @@ ssize_t tls_write(tls_t *tls, void *buf, size_t size)
 
 int tls_want_write(tls_t *tls, int events)
 {
+  if (tls && (events & tls->write_events) && tls->pong_pending) {
+    int ret = tls_finish_pong(tls);
+    return ret > 0 ? 1 : ret;
+  }
+
   if (tls && (events & tls->write_events)) {
     int ret;
     void *buf = tls->write_buffer;
@@ -1055,6 +1376,24 @@ int tls_connect(su_root_magic_t *magic, su_wait_t *w, tport_t *self)
   if (self->tp_is_connected == 0) {
     int ret, status;
 
+    /* Offer the server_name (SNI) extension on outbound connections so that a
+       peer fronted by a load balancer can select the right certificate.  RFC
+       6066 forbids a literal address here, so only a DNS name is sent. */
+    if (!self->tp_accepted && tls->sni && !tls->sni_sent) {
+      char const *sni = self->tp_canon ? self->tp_canon : self->tp_host;
+
+      tls->sni_sent = 1;
+      if (sni && *sni && !host_is_ip_address(sni)) {
+        if (SSL_set_tlsext_host_name(tls->con, sni) != 1) {
+          tls_log_errors(3, "SSL_set_tlsext_host_name", 0);
+        }
+        else {
+          SU_DEBUG_9(("%s(%p): sending SNI \"%s\"\n",
+                      __func__, (void *)self, sni));
+        }
+      }
+    }
+
     ret = self->tp_accepted ? SSL_accept(tls->con) : SSL_connect(tls->con);
     status = SSL_get_error(tls->con, ret);
 
@@ -1075,7 +1414,7 @@ int tls_connect(su_root_magic_t *magic, su_wait_t *w, tport_t *self)
 
       case SSL_ERROR_NONE:
         /* TLS Handshake complete */
-	status = tls_post_connection_check(self, tls);
+        status = tls_post_connection_check(self, tls);
         if ( status == X509_V_OK ) {
           su_wait_t wait[1] = {SU_WAIT_INIT};
           tport_master_t *mr = self->tp_master;
@@ -1084,6 +1423,8 @@ int tls_connect(su_root_magic_t *magic, su_wait_t *w, tport_t *self)
           su_root_deregister(mr->mr_root, self->tp_index);
           self->tp_index = -1;
           self->tp_events = SU_WAIT_IN | SU_WAIT_ERR | SU_WAIT_HUP;
+
+          SU_DEBUG_9(("%s: TLS handshake complete.\n", __func__));
 
           if (((su_wait_create_ret = su_wait_create(wait, self->tp_socket, self->tp_events)) == -1) ||
              ((self->tp_index = su_root_register(mr->mr_root, wait, tport_wakeup,
@@ -1111,10 +1452,30 @@ int tls_connect(su_root_magic_t *magic, su_wait_t *w, tport_t *self)
 
           return 0;
 	}
+        /* The handshake itself succeeded but the peer's certificate was
+           rejected -- untrusted issuer, expired, or a subject that does not
+           match where we dialed.  Say so: without this the connection is just
+           closed and the only symptom is a 503, with nothing logged at all. */
+        SU_DEBUG_1(("%s(%p): TLS peer certificate rejected %s %s:%s: %s\n",
+                    __func__, (void *)self,
+                    self->tp_accepted ? "from" : "to",
+                    self->tp_canon ? self->tp_canon : (self->tp_host ? self->tp_host : "?"),
+                    self->tp_port ? self->tp_port : "?",
+                    X509_verify_cert_error_string(status)));
 	break;
 
       default:
-        tls_log_errors(3, "TLS setup failed", status);
+        /* Log at level 1: for an outbound connection this is the only place a
+           peer's handshake_failure / certificate_required alert is visible, and
+           without it a peer that requires client authentication (mutual TLS)
+           just presents as an unexplained transport failure. */
+        SU_DEBUG_1(("%s(%p): TLS handshake failed %s %s:%s (SSL_get_error %d)\n",
+                    __func__, (void *)self,
+                    self->tp_accepted ? "from" : "to",
+                    self->tp_canon ? self->tp_canon : (self->tp_host ? self->tp_host : "?"),
+                    self->tp_port ? self->tp_port : "?",
+                    status));
+        tls_log_errors(1, "TLS setup failed", 0);
         break;
     }
   }
