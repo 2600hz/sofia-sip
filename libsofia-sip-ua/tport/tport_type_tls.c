@@ -152,8 +152,13 @@ static int tport_tls_init_primary(tport_primary_t *pri,
 				  tagi_t const *tags,
 				  char const **return_culprit)
 {
+  tport_tls_primary_t *tlspri = (tport_tls_primary_t *)pri;
+
   if (tport_tls_init_master(pri, tpn, ai, tags, return_culprit) < 0)
     return -1;
+
+  /* The certificate of a server connection may depend on the server name */
+  tls_set_sni(tlspri->tlspri_master, pri->pri_master);
 
   return tport_tcp_init_primary(pri, tpn, ai, tags, return_culprit);
 }
@@ -461,6 +466,9 @@ static int tport_tls_init_secondary(tport_t *self, int socket, int accepted,
   tlstp->tlstp_context = tls_init_secondary(master, socket, accepted);
   if (!tlstp->tlstp_context)
     return *return_reason = "tls_init_slave", -1;
+
+  if (accepted)
+    tls_set_tport(tlstp->tlstp_context, self);
 
   return 0;
 }

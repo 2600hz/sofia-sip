@@ -92,6 +92,7 @@ static int once;
 
 char const tls_version[] = OPENSSL_VERSION_TEXT;
 static int tls_ex_data_idx = -1; /* see SSL_get_ex_new_index(3ssl) */
+static int tls_sni_ex_idx = -1;	 /* tport_t of a server connection, for SNI */
 
 static void
 tls_init_once(void)
@@ -99,6 +100,14 @@ tls_init_once(void)
   SSL_library_init();
   SSL_load_error_strings();
   tls_ex_data_idx = SSL_get_ex_new_index(0, "sofia-sip private data", NULL, NULL, NULL);
+  tls_sni_ex_idx = SSL_get_ex_new_index(0, "sofia-sip tport", NULL, NULL, NULL);
+}
+
+/** The SSL ex data index holding the tport of a server connection */
+int tls_sni_ex_index(void)
+{
+  ONCE_INIT(tls_init_once);
+  return tls_sni_ex_idx;
 }
 
 enum  { tls_master = 0, tls_slave = 1};
@@ -135,6 +144,9 @@ struct tls_s {
 
   /* Master only: the settings ctx was built from, to rebuild it on reload */
   tls_issues_t *issues;
+
+  /* Listener master only: chooses the certificate by server name (SNI) */
+  tport_master_t *sni_master;
 };
 
 enum { tls_buffer_size = 16384 };
@@ -782,7 +794,28 @@ void tls_reload_commit(tls_t *master, tls_t *fresh)
   master->ctx = fresh->ctx, fresh->ctx = old;
   tport_tls_free(fresh);
 
+  if (master->sni_master)
+    tport_sni_install(master->ctx, master->sni_master);
+
   SU_DEBUG_3(("%s: reloaded certificate %s\n", __func__, master->issues->cert));
+}
+
+/** Let the server connections of a listener choose their certificate by
+ * server name (SNI), see tport_sni.c */
+void tls_set_sni(tls_t *master, tport_master_t *mr)
+{
+  if (!master || master->type != tls_master)
+    return;
+
+  master->sni_master = mr;
+  tport_sni_install(master->ctx, mr);
+}
+
+/** Tell the client hello callback which tport a connection is */
+void tls_set_tport(tls_t *tls, tport_t *tp)
+{
+  if (tls && tls->con)
+    SSL_set_ex_data(tls->con, tls_sni_ex_index(), tp);
 }
 
 /** Rebuild a master's context from other certificate files.
@@ -1327,11 +1360,7 @@ int tls_events(tls_t const *tls, int mask)
 
 int tls_connect(su_root_magic_t *magic, su_wait_t *w, tport_t *self)
 {
-  tport_master_t *mr = self->tp_master;
-  tport_tls_t *tlstp = (tport_tls_t *)self;
-  tls_t *tls;
   int events = su_wait_events(w, self->tp_socket);
-  int error;
 
   SU_DEBUG_7(("%s(%p): events%s%s%s%s\n", __func__, (void *)self,
               events & (SU_WAIT_CONNECT) ? " CONNECTING" : "",
@@ -1348,6 +1377,21 @@ int tls_connect(su_root_magic_t *magic, su_wait_t *w, tport_t *self)
 
   if (events & SU_WAIT_HUP && !self->tp_closed)
     tport_hup_event(self);
+
+  return tls_handshake(self);
+}
+
+/** Go on with the TLS handshake of a connection.
+ *
+ * Called on its socket events, and when the certificate it waited for
+ * (tport_sni.c) is known.
+ */
+int tls_handshake(tport_t *self)
+{
+  tport_master_t *mr = self->tp_master;
+  tport_tls_t *tlstp = (tport_tls_t *)self;
+  tls_t *tls;
+  int error;
 
   if (self->tp_closed) {
     SU_DEBUG_9(("%s(%p): tport was closed during connect. Returning, but set secondary timer first.\n",
@@ -1411,6 +1455,17 @@ int tls_connect(su_root_magic_t *magic, su_wait_t *w, tport_t *self)
         su_root_eventmask(mr->mr_root, self->tp_index,
                            self->tp_socket, self->tp_events);
         return 0;
+
+#ifdef SSL_ERROR_WANT_CLIENT_HELLO_CB
+      case SSL_ERROR_WANT_CLIENT_HELLO_CB:
+        /* The client asked for a server name whose certificate the
+           application is looking up (tport_sni.c): wait for the answer,
+           which calls tls_handshake() again, or for the peer to go */
+        self->tp_events = SU_WAIT_ERR | SU_WAIT_HUP;
+        su_root_eventmask(mr->mr_root, self->tp_index,
+                          self->tp_socket, self->tp_events);
+        return 0;
+#endif
 
       case SSL_ERROR_NONE:
         /* TLS Handshake complete */

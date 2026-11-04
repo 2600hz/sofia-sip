@@ -292,6 +292,29 @@ TPORT_DLL int tport_reload_tls(tport_t *self, char const *cert_dir);
 /** Reload the certificates of all TLS and WSS primaries from their files. */
 TPORT_DLL int tport_reload_tls_files(tport_t *self);
 
+/** Defined when the tport_sni functions below are there. */
+#define TPORT_SNI_API 1
+
+/** Called for a TLS server name (SNI) with no certificate of its own.
+ * @sa tport_sni_bind() */
+typedef void tport_sni_f(void *magic, tport_t *master, char const *name);
+
+/** Ask for the certificates of TLS server names (SNI) with none. */
+TPORT_DLL int tport_sni_bind(tport_t *self, tport_sni_f *callback,
+			     void *magic, unsigned timeout);
+
+/** Serve a certificate (PEM, with its key) for every name it is for. */
+TPORT_DLL int tport_sni_add(tport_t *self, char const *pem, size_t len);
+
+/** Answer a request for a server name with no certificate. */
+TPORT_DLL int tport_sni_none(tport_t *self, char const *name);
+
+/** Stop serving a server name (NULL: every name) with its certificate. */
+TPORT_DLL int tport_sni_remove(tport_t *self, char const *name);
+
+/** Is a server name served with a certificate of its own? */
+TPORT_DLL int tport_sni_served(tport_t const *self, char const *name);
+
 /** Return true if transport is being updated. */
 TPORT_DLL int tport_is_updating(tport_t const *self);
 

@@ -132,6 +132,11 @@ typedef struct wsh_s {
 	ws_opcode_t opcode;
 	ws_opcode_t msg_opcode;	/* opcode of a fragmented message's first frame */
 	char mask[4];
+
+	/* Set as ex data of the SSL of a server connection, at this index:
+	   the client hello callback finds its transport by it (tport_sni.c) */
+	void *ssl_owner;
+	int ssl_owner_index;
 } wsh_t;
 
 ssize_t ws_send_buf(wsh_t *wsh, ws_opcode_t oc);
@@ -144,6 +149,7 @@ ssize_t ws_read_frame(wsh_t *wsh, ws_opcode_t *oc, uint8_t **data);
 ssize_t ws_write_frame(wsh_t *wsh, ws_opcode_t oc, void *data, size_t bytes);
 void ws_set_global_payload_size_max(ssize_t bytes);
 int ws_init(wsh_t *wsh, ws_socket_t sock, SSL_CTX *ssl_ctx, int close_sock, int block, int stay_open);
+int ws_init_owner(wsh_t *wsh, ws_socket_t sock, SSL_CTX *ssl_ctx, int close_sock, int block, int stay_open, void *ssl_owner, int ssl_owner_index);
 ssize_t ws_close(wsh_t *wsh, int16_t reason);
 void ws_destroy(wsh_t *wsh);
 void init_ssl(void);

@@ -341,6 +341,7 @@ int tport_reload_tls(tport_t *self, char const *cert_dir)
         if (new_ctx) {
           SSL_CTX_free(wspri->ssl_ctx);
           wspri->ssl_ctx = new_ctx;
+          tport_sni_install(new_ctx, tp->tp_master);
           reloaded++;
           SU_DEBUG_3(("tport_reload_tls: WSS certificates reloaded successfully\n" VA_NONE));
         } else {
@@ -437,6 +438,41 @@ int tport_reload_tls_files(tport_t *self)
 
   return reloaded;
 }
+
+#if !HAVE_TLS
+/* Without TLS there is no server name to choose a certificate by;
+   tport_sni.c has these otherwise */
+int tport_sni_bind(tport_t *self, tport_sni_f *callback, void *magic,
+		   unsigned timeout)
+{
+  (void)self, (void)callback, (void)magic, (void)timeout;
+  return su_seterrno(ENOSYS);
+}
+
+int tport_sni_add(tport_t *self, char const *pem, size_t len)
+{
+  (void)self, (void)pem, (void)len;
+  return su_seterrno(ENOSYS);
+}
+
+int tport_sni_none(tport_t *self, char const *name)
+{
+  (void)self, (void)name;
+  return su_seterrno(ENOSYS);
+}
+
+int tport_sni_remove(tport_t *self, char const *name)
+{
+  (void)self, (void)name;
+  return su_seterrno(ENOSYS);
+}
+
+int tport_sni_served(tport_t const *self, char const *name)
+{
+  (void)self, (void)name;
+  return su_seterrno(ENOSYS);
+}
+#endif
 
 /** Return true if transport is being updated. */
 int tport_is_updating(tport_t const *self)
@@ -759,6 +795,10 @@ void tport_destroy(tport_t *self)
   while (mr->mr_primaries)
     tport_zap_primary(mr->mr_primaries);
 
+#if HAVE_TLS
+  tport_sni_destroy(mr);
+#endif
+
 #if HAVE_SOFIA_STUN
   tport_deinit_stun_server(mr);
 #endif
@@ -1077,6 +1117,9 @@ tport_t *tport_alloc_secondary(tport_primary_t *pri,
     if (pri->pri_vtable->vtp_init_secondary &&
 
 		pri->pri_vtable->vtp_init_secondary(self, socket, accepted, return_reason) < 0) {
+#if HAVE_TLS
+      tport_sni_forget(mr, self);
+#endif
       if (pri->pri_vtable->vtp_deinit_secondary) {
         pri->pri_vtable->vtp_deinit_secondary(self);
       }
@@ -1287,6 +1330,11 @@ void tport_zap_secondary(tport_t *self)
 
   if (self->tp_timer)
     su_timer_destroy(self->tp_timer), self->tp_timer = NULL;
+
+#if HAVE_TLS
+  /* A TLS handshake may wait for a certificate (tport_sni.c) */
+  tport_sni_forget(self->tp_master, self);
+#endif
 
   /* Do not deinit primary as secondary! */
   if (tport_is_secondary(self) && self->tp_pri->pri_vtable->vtp_deinit_secondary) {

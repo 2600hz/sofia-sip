@@ -639,6 +639,10 @@ int establish_logical_layer(wsh_t *wsh)
 			assert(wsh->ssl);
 
 			SSL_set_fd(wsh->ssl, wsh->sock);
+
+			if (wsh->ssl_owner && wsh->ssl_owner_index >= 0) {
+				SSL_set_ex_data(wsh->ssl, wsh->ssl_owner_index, wsh->ssl_owner);
+			}
 		}
 
 		do {
@@ -655,6 +659,14 @@ int establish_logical_layer(wsh_t *wsh)
 
 			if (code < 0) {
 				int ssl_err = SSL_get_error(wsh->ssl, code);
+#ifdef SSL_ERROR_WANT_CLIENT_HELLO_CB
+				if (ssl_err == SSL_ERROR_WANT_CLIENT_HELLO_CB) {
+					/* The certificate for the server name the client
+					   asked for is being looked up: the owner calls
+					   again when it is known */
+					return -2;
+				}
+#endif
 				if (!SSL_WANT_READ_WRITE(ssl_err)) {
 					wss_error(wsh, ssl_err, "establish_logical_layer: SSL_accept");
 					return -1;
@@ -712,8 +724,17 @@ void ws_set_global_payload_size_max(ssize_t bytes)
 
 int ws_init(wsh_t *wsh, ws_socket_t sock, SSL_CTX *ssl_ctx, int close_sock, int block, int stay_open)
 {
+	return ws_init_owner(wsh, sock, ssl_ctx, close_sock, block, stay_open, NULL, -1);
+}
+
+/* ws_init(), and the SSL of the connection gets ssl_owner as ex data at
+   ssl_owner_index before its handshake starts */
+int ws_init_owner(wsh_t *wsh, ws_socket_t sock, SSL_CTX *ssl_ctx, int close_sock, int block, int stay_open, void *ssl_owner, int ssl_owner_index)
+{
 	memset(wsh, 0, sizeof(*wsh));
 
+	wsh->ssl_owner = ssl_owner;
+	wsh->ssl_owner_index = ssl_owner_index;
 	wsh->payload_size_max = ws_global_payload_size_max;
 	wsh->sock = sock;
 	wsh->block = block;

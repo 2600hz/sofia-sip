@@ -52,6 +52,7 @@ typedef struct tp_test_s tp_test_t;
 
 #include <sofia-sip/su_wait.h>
 #include <sofia-sip/su_md5.h>
+#include <sofia-sip/su_string.h>
 
 #include "tport_internal.h"	/* Get SU_DEBUG_*() */
 
@@ -74,6 +75,7 @@ typedef struct tp_test_s tp_test_t;
 #if HAVE_TLS
 #include <unistd.h>
 #include <dirent.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
@@ -2159,6 +2161,337 @@ static int wss_reload_test(tp_test_t *tt)
   END();
 }
 
+#if HAVE_TLS && HAVE_SOFIA_NTH && defined(SSL_CLIENT_HELLO_SUCCESS)
+/** PEM text with a self-signed certificate for @a cn, with the
+ * subjectAltName @a san if any, and its key */
+static char *sni_test_pem(tp_test_t *tt, char const *cn, char const *san)
+{
+  EVP_PKEY *pkey = tls_test_key();
+  X509 *x509 = X509_new();
+  X509_EXTENSION *ext = NULL;
+  BIO *bio = BIO_new(BIO_s_mem());
+  char *pem = NULL, *data;
+  long len;
+
+  if (!pkey || !x509 || !bio)
+    goto done;
+
+  X509_set_version(x509, 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
+  X509_gmtime_adj(X509_getm_notBefore(x509), -60);
+  X509_gmtime_adj(X509_getm_notAfter(x509), 3600);
+  X509_NAME_add_entry_by_txt(X509_get_subject_name(x509), "CN", MBSTRING_ASC,
+			     (unsigned char const *)cn, -1, -1, 0);
+  X509_set_issuer_name(x509, X509_get_subject_name(x509));
+  X509_set_pubkey(x509, pkey);
+
+  if (san &&
+      (!(ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name,
+				   (char *)san)) ||
+       !X509_add_ext(x509, ext, -1)))
+    goto done;
+
+  if (!X509_sign(x509, pkey, EVP_sha256()) ||
+      !PEM_write_bio_X509(bio, x509) ||
+      !PEM_write_bio_PrivateKey(bio, pkey, NULL, NULL, 0, NULL, NULL))
+    goto done;
+
+  if ((len = BIO_get_mem_data(bio, &data)) > 0)
+    pem = su_strndup(tt->tt_home, data, (size_t)len);
+
+ done:
+  X509_EXTENSION_free(ext);
+  X509_free(x509);
+  EVP_PKEY_free(pkey);
+  BIO_free(bio);
+
+  return pem;
+}
+
+/** What the SNI callback of the test does */
+enum sni_test_mode {
+  SNI_TEST_NOW,			/* answers from the callback */
+  SNI_TEST_LATER,		/* answers later, with a certificate */
+  SNI_TEST_NONE_LATER,		/* answers later, without one */
+  SNI_TEST_NEVER		/* does not answer */
+};
+
+struct sni_test {
+  tport_t *st_srv;
+  enum sni_test_mode st_mode;
+  char const *st_pem;		/* the certificate it answers with */
+  int st_calls;
+  int st_pending;		/* asked, not answered yet */
+  char st_name[256];		/* last name asked for */
+};
+
+static void sni_test_callback(void *magic, tport_t *master, char const *name)
+{
+  struct sni_test *st = magic;
+
+  st->st_calls++;
+  strncpy(st->st_name, name, sizeof st->st_name - 1);
+  st->st_name[sizeof st->st_name - 1] = '\0';
+
+  if (st->st_mode == SNI_TEST_NOW)
+    tport_sni_add(master, st->st_pem, strlen(st->st_pem));
+  else
+    st->st_pending = 1;
+}
+
+/** Answer a pending request, as an application would later */
+static void sni_test_answer(struct sni_test *st)
+{
+  if (!st || !st->st_pending)
+    return;
+
+  st->st_pending = 0;
+
+  if (st->st_mode == SNI_TEST_LATER)
+    tport_sni_add(st->st_srv, st->st_pem, strlen(st->st_pem));
+  else if (st->st_mode == SNI_TEST_NONE_LATER)
+    tport_sni_none(st->st_srv, st->st_name);
+}
+
+/** Connect asking for @a name (SNI, none if NULL); the root runs
+ * meanwhile, and a pending request is answered after a few steps */
+static SSL *sni_test_connect(tp_test_t *tt, SSL_CTX *ctx, char const *port,
+			     char const *name, struct sni_test *st)
+{
+  int s = ssl_test_socket(tt, port);
+  SSL *ssl = s != -1 ? SSL_new(ctx) : NULL;
+  /* By the clock: a step returns at once while some socket is ready */
+  su_time_t until = su_time_add(su_now(), 5000);
+  int r = 0, steps = 0;
+
+  if (!ssl) {
+    if (s != -1)
+      su_close(s);
+    return NULL;
+  }
+
+  SSL_set_fd(ssl, s);
+  if (name)
+    SSL_set_tlsext_host_name(ssl, name);
+
+  while (su_time_cmp(su_now(), until) < 0) {
+    r = SSL_connect(ssl);
+    if (r == 1)
+      return ssl;
+    r = SSL_get_error(ssl, r);
+    if (r != SSL_ERROR_WANT_READ && r != SSL_ERROR_WANT_WRITE)
+      break;
+    su_root_step(tt->tt_root, 10);
+    if (st && st->st_pending && ++steps == 5)
+      sni_test_answer(st), steps = 0;
+  }
+
+  fprintf(stderr, "sni_test_connect(%s): no handshake, "
+	  "SSL_get_error %d, errno %d\n", name ? name : "", r, errno);
+  ERR_print_errors_fp(stderr);
+  ssl_test_close(ssl);
+  return NULL;
+}
+
+/** Does the server present the certificate for @a cn when asked for
+ * @a name? */
+static int sni_test_presents(tp_test_t *tt, SSL_CTX *ctx, char const *port,
+			     char const *name, struct sni_test *st,
+			     char const *cn)
+{
+  SSL *ssl = sni_test_connect(tt, ctx, port, name, st);
+  int ok = ssl && ssl_test_peer(ssl, cn);
+
+  if (ssl)
+    ssl_test_close(ssl);
+
+  return ok;
+}
+#endif
+
+/** Test certificates chosen by server name (SNI) on TLS and WSS */
+static int tls_sni_test(tp_test_t *tt)
+{
+  BEGIN();
+
+#if HAVE_TLS && HAVE_SOFIA_NTH && defined(SSL_CLIENT_HELLO_SUCCESS)
+  /* Bound one by one: they would share a port otherwise */
+  tp_name_t tls_name[1] = {{ "tls", "*", "127.0.0.1", "*", NULL, "server" }};
+  tp_name_t wss_name[1] = {{ "wss", "*", "127.0.0.1", "*", NULL, "server" }};
+  char const *tls_transports[] = { "tls", NULL };
+  char const *wss_transports[] = { "wss", NULL };
+  char *cert = tls_test_file(tt, "sni-cert.pem");
+  char *key = tls_test_file(tt, "sni-key.pem");
+  char const *ports[2] = { NULL, NULL };
+  char const *a, *w, *b, *c, *f, *host;
+  struct sni_test st[1];
+  SSL_CTX *ctx;
+  SSL *ssl;
+  tport_t *srv, *tp;
+  int i, s;
+
+  memset(st, 0, sizeof st);
+
+  TEST(tls_test_write_pair(cert, key, "tport-sni-listener", 0, NULL, NULL), 0);
+
+  TEST_1(srv = tport_tcreate(tt, tp_test_class, tt->tt_root, TAG_END()));
+  TEST(tport_tbind(srv, tls_name, tls_transports,
+		   TPTAG_SERVER(1),
+		   TPTAG_TLS_CERTIFICATE_FILE(cert),
+		   TPTAG_TLS_CERTIFICATE_KEY_FILE(key),
+		   TAG_END()),
+       0);
+  TEST(tport_tbind(srv, wss_name, wss_transports,
+		   TPTAG_SERVER(1),
+		   TPTAG_TLS_CERTIFICATE_FILE(cert),
+		   TPTAG_TLS_CERTIFICATE_KEY_FILE(key),
+		   TAG_END()),
+       0);
+  for (tp = tport_primaries(srv); tp; tp = tport_next(tp)) {
+    if (su_casematch(tport_name(tp)->tpn_proto, "tls"))
+      ports[0] = tport_name(tp)->tpn_port;
+    else if (su_casematch(tport_name(tp)->tpn_proto, "wss"))
+      ports[1] = tport_name(tp)->tpn_port;
+  }
+  TEST_1(ports[0]);
+  TEST_1(ports[1]);
+  TEST_1(strcmp(ports[0], ports[1]));
+
+  TEST_1(ctx = SSL_CTX_new(TLS_client_method()));
+  TEST_1(a = sni_test_pem(tt, "a.example.org", NULL));
+  TEST_1(w = sni_test_pem(tt, "tport-sni-wildcard", "DNS:*.w.example.org"));
+  TEST_1(b = sni_test_pem(tt, "b.example.org", NULL));
+  TEST_1(c = sni_test_pem(tt, "c.example.org",
+			  "DNS:c.example.org,DNS:c2.example.org"));
+  TEST_1(f = sni_test_pem(tt, "f.example.org", NULL));
+
+  /* Certificates given beforehand, by common name or subjectAltName */
+  TEST(tport_sni_add(srv, a, strlen(a)), 1);
+  TEST(tport_sni_add(srv, w, strlen(w)), 1);
+  TEST(tport_sni_add(srv, "no certificate", 14), -1);
+  TEST(tport_sni_served(srv, "A.Example.Org."), 1);
+  TEST(tport_sni_served(srv, "x.w.example.org"), 1);
+  TEST(tport_sni_served(srv, "x.y.w.example.org"), 0);
+  TEST(tport_sni_served(srv, "b.example.org"), 0);
+  TEST(tport_sni_served(srv, "no name"), -1);
+
+  for (i = 0; i < 2; i++) {
+    char const *port = ports[i];
+
+    TEST_1(sni_test_presents(tt, ctx, port, "a.example.org", NULL,
+			     "a.example.org"));
+    TEST_1(sni_test_presents(tt, ctx, port, "A.Example.Org.", NULL,
+			     "a.example.org"));
+    /* No server name, or one with no certificate: the listener's */
+    TEST_1(sni_test_presents(tt, ctx, port, NULL, NULL,
+			     "tport-sni-listener"));
+    TEST_1(sni_test_presents(tt, ctx, port, "nobody.example.org", NULL,
+			     "tport-sni-listener"));
+    /* A wildcard serves one level only */
+    TEST_1(sni_test_presents(tt, ctx, port, "x.w.example.org", NULL,
+			     "tport-sni-wildcard"));
+    TEST_1(sni_test_presents(tt, ctx, port, "x.y.w.example.org", NULL,
+			     "tport-sni-listener"));
+  }
+
+  /* Names with no certificate are asked for */
+  st->st_srv = srv;
+  TEST(tport_sni_bind(srv, sni_test_callback, st, 400), 0);
+
+  /* Answered from the callback; then known, not asked again */
+  st->st_mode = SNI_TEST_NOW, st->st_pem = b;
+  TEST_1(sni_test_presents(tt, ctx, ports[0], "b.example.org", st,
+			   "b.example.org"));
+  TEST(st->st_calls, 1);
+  TEST_1(sni_test_presents(tt, ctx, ports[1], "b.example.org", st,
+			   "b.example.org"));
+  TEST(st->st_calls, 1);
+
+  /* Answered later, with a certificate for more names */
+  st->st_mode = SNI_TEST_LATER, st->st_pem = c;
+  TEST_1(sni_test_presents(tt, ctx, ports[1], "c2.example.org", st,
+			   "c.example.org"));
+  TEST(st->st_calls, 2);
+  TEST_S(st->st_name, "c2.example.org");
+  TEST_1(sni_test_presents(tt, ctx, ports[0], "c.example.org", st,
+			   "c.example.org"));
+  TEST(st->st_calls, 2);
+
+  /* Answered later, without a certificate; not asked again for a while */
+  st->st_mode = SNI_TEST_NONE_LATER;
+  TEST_1(sni_test_presents(tt, ctx, ports[0], "d.example.org", st,
+			   "tport-sni-listener"));
+  TEST(st->st_calls, 3);
+  TEST_1(sni_test_presents(tt, ctx, ports[1], "d.example.org", st,
+			   "tport-sni-listener"));
+  TEST(st->st_calls, 3);
+
+  /* Not answered: the listener's certificate when the time is up */
+  st->st_mode = SNI_TEST_NEVER;
+  TEST_1(sni_test_presents(tt, ctx, ports[1], "e.example.org", st,
+			   "tport-sni-listener"));
+  TEST(st->st_calls, 4);
+  TEST_1(sni_test_presents(tt, ctx, ports[0], "e.example.org", st,
+			   "tport-sni-listener"));
+  TEST(st->st_calls, 4);
+  st->st_pending = 0;
+
+  /* A name no longer served is asked for again */
+  TEST(tport_sni_remove(srv, "a.example.org"), 1);
+  TEST(tport_sni_served(srv, "a.example.org"), 0);
+  st->st_mode = SNI_TEST_NONE_LATER;
+  TEST_1(sni_test_presents(tt, ctx, ports[0], "a.example.org", st,
+			   "tport-sni-listener"));
+  TEST(st->st_calls, 5);
+
+  /* The WebSocket upgrade follows a handshake that waited */
+  st->st_mode = SNI_TEST_LATER, st->st_pem = f;
+  TEST_1(ssl = sni_test_connect(tt, ctx, ports[1], "f.example.org", st));
+  TEST_1(ssl_test_peer(ssl, "f.example.org"));
+  TEST(wss_test_upgrade(tt, ssl), 0);
+  ssl_test_close(ssl);
+  TEST(st->st_calls, 6);
+
+  /* Clients going away while their handshakes wait */
+  st->st_mode = SNI_TEST_NEVER;
+  for (i = 0; i < 2; i++) {
+    int j;
+
+    TEST_1((s = ssl_test_socket(tt, ports[i])) != -1);
+    TEST_1(ssl = SSL_new(ctx));
+    SSL_set_fd(ssl, s);
+    host = i ? "h.example.org" : "g.example.org";
+    SSL_set_tlsext_host_name(ssl, host);
+    for (j = 0; j < 50 && st->st_calls < 7 + i; j++) {
+      SSL_connect(ssl);
+      su_root_step(tt->tt_root, 10);
+    }
+    TEST(st->st_calls, 7 + i);
+    ssl_test_close(ssl);
+  }
+  for (i = 0; i < 60; i++)
+    su_root_step(tt->tt_root, 10);
+  st->st_pending = 0;
+
+  /* Without the callback a name gets the listener's certificate at once */
+  TEST(tport_sni_bind(srv, NULL, NULL, 0), 0);
+  TEST_1(sni_test_presents(tt, ctx, ports[0], "i.example.org", st,
+			   "tport-sni-listener"));
+  TEST(st->st_calls, 8);
+
+  /* Every name no longer served */
+  TEST(tport_sni_remove(srv, NULL), 5);
+  TEST(tport_sni_served(srv, "x.w.example.org"), 0);
+  TEST_1(sni_test_presents(tt, ctx, ports[1], "b.example.org", st,
+			   "tport-sni-listener"));
+
+  SSL_CTX_free(ctx);
+  tport_destroy(srv);
+#endif
+
+  END();
+}
+
 static int sigcomp_test(tp_test_t *tt)
 {
   BEGIN();
@@ -2490,6 +2823,7 @@ int main(int argc, char *argv[])
     retval |= tls_passphrase_reload_test(tt); fflush(stdout);
     retval |= tls_client_reload_test(tt); fflush(stdout);
     retval |= wss_reload_test(tt); fflush(stdout);
+    retval |= tls_sni_test(tt); fflush(stdout);
     if (0) {			/* Not yet working... */
       retval |= stun_test(tt); fflush(stdout);
     }

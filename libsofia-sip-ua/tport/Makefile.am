@@ -42,7 +42,7 @@ nobase_include_sofia_HEADERS = \
 			sofia-sip/tport.h sofia-sip/tport_tag.h \
 			sofia-sip/tport_plugins.h
 
-TLS_SRC =		tport_type_tls.c tport_tls.c tport_tls.h
+TLS_SRC =		tport_type_tls.c tport_tls.c tport_tls.h tport_sni.c
 if HAVE_TLS
 USE_TLS_SRC = 		$(TLS_SRC)
 endif

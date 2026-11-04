@@ -114,6 +114,18 @@ int tls_want_write(tls_t *tls, int events);
 int tls_events(tls_t const *tls, int flags);
 void tls_init(void);
 
+/* Server name indication (SNI) of server connections, see tport_sni.c */
+struct ssl_ctx_st;
+
+int tls_sni_ex_index(void);
+void tls_set_sni(tls_t *master, tport_master_t *mr);
+void tls_set_tport(tls_t *tls, tport_t *tp);
+int tls_handshake(tport_t *self);
+
+void tport_sni_install(struct ssl_ctx_st *ctx, tport_master_t *mr);
+void tport_sni_forget(tport_master_t *mr, tport_t *tp);
+void tport_sni_destroy(tport_master_t *mr);
+
 SOFIA_END_DECLS
 
 #endif

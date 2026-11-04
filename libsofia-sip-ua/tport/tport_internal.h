@@ -331,6 +331,9 @@ struct tport_master {
 
   tport_stun_server_t *mr_stun_server;
 
+  /** Certificates chosen by TLS server name (SNI), see tport_sni.c */
+  struct tport_sni_s *mr_sni;
+
 #if 0
   struct tport_nat_s {
     int initialized;

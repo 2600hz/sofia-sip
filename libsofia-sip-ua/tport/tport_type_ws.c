@@ -652,6 +652,7 @@ void tport_ws_reload_finish(tport_primary_t *pri, int commit)
   if (commit) {
     SSL_CTX_free(wspri->ssl_ctx);
     wspri->ssl_ctx = ctx;
+    tport_sni_install(ctx, pri->pri_master);
     SU_DEBUG_3(("%s: reloaded certificate %s\n", __func__, wspri->ws_cert));
   }
   else
@@ -705,6 +706,7 @@ static int tport_ws_init_primary_secure(tport_primary_t *pri,
       return -1;
     }
 
+    tport_sni_install(wspri->ssl_ctx, pri->pri_master);
     wspri->ssl_method = SSLv23_server_method();
     wspri->ws_secure = 1;
 
@@ -747,6 +749,7 @@ static int tport_ws_init_primary_secure(tport_primary_t *pri,
   if (!(wspri->ssl_ctx = tport_ws_ssl_ctx(wspri)))
     goto done;
 
+  tport_sni_install(wspri->ssl_ctx, pri->pri_master);
   wspri->ws_secure = 1;
 
   ret = tport_ws_init_primary(pri, tpn, ai, tags, return_culprit);
@@ -827,7 +830,11 @@ int tport_ws_init_secondary(tport_t *self, int socket, int accepted,
 
   memset(&wstp->ws, 0, sizeof(wstp->ws));
 
-  if (ws_init(&wstp->ws, socket, wstp->ws_secure ? wspri->ssl_ctx : NULL, 0, 0, 0) < 0) {
+  /* The client hello callback finds the transport of a server connection
+     from its SSL, to choose the certificate by server name (tport_sni.c) */
+  if (ws_init_owner(&wstp->ws, socket, wstp->ws_secure ? wspri->ssl_ctx : NULL, 0, 0, 0,
+		    accepted && wstp->ws_secure ? self : NULL,
+		    accepted && wstp->ws_secure ? tls_sni_ex_index() : -1) < 0) {
 	  ws_destroy(&wstp->ws);
 	  wstp->ws_initialized = -1;
 	  return *return_reason = "WS_INIT", -1;
@@ -843,6 +850,23 @@ int tport_ws_init_secondary(tport_t *self, int socket, int accepted,
   SU_DEBUG_3(("%p initialize ws%s transport %p.\n", (void *) self, wstp->ws_secure ? "s" : "", (void *) &wstp->ws));
 
   return 0;
+}
+
+/** Go on with a WSS handshake that waited for the certificate of the server
+ * name its client asked for (tport_sni.c) */
+void tport_ws_sni_resume(tport_t *self)
+{
+  tport_ws_t *wstp = (tport_ws_t *)self;
+
+  if (wstp->ws_initialized != 1 || self->tp_closed)
+    return;
+
+  if (establish_logical_layer(&wstp->ws) == -1) {
+    SU_DEBUG_3(("%s(%p): TLS handshake failed\n", __func__, (void *)self));
+    tport_close(self);
+  }
+
+  tport_set_secondary_timer(self);
 }
 
 static void tport_ws_deinit_secondary(tport_t *self)
