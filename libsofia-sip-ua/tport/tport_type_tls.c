@@ -189,8 +189,7 @@ static int tport_tls_init_master(tport_primary_t *pri,
   char const *tls_client_ca_file = NULL ;
   unsigned tls_sni = 1;
   char const *tls_ciphers = NULL;
-  //unsigned tls_version = 1;
-  unsigned tls_version = 7;
+  unsigned tls_version = 1;
   unsigned tls_timeout = 300;
   unsigned tls_verify = 0;
   char const *passphrase = NULL;
