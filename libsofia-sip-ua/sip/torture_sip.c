@@ -49,6 +49,7 @@
 #include <sofia-sip/su_tag.h>
 #include <sofia-sip/su_tag_class.h>
 #include <sofia-sip/su_tag_io.h>
+#include <sofia-sip/su_string.h>
 
 #include "sofia-sip/sip_parser.h"
 #include <sofia-sip/sip_util.h>
@@ -939,6 +940,18 @@ int test_basic(void)
   END();
 }
 
+/* X-FS-Core-UUID has the hash of Server: the table generator takes it from
+ * the first word of its comment in sip.h ("Server UUID"). The parser does
+ * not find it by name, so a received X-FS-Core-UUID lands among the
+ * unknown headers, which is where mod_sofia looks for it
+ * (sofia_glue_get_unknown_header()). The tables are checked around that,
+ * and test_x_fs_core_uuid() checks it stays so. */
+static int is_x_fs_core_uuid_pair(msg_hclass_t const *a, msg_hclass_t const *b)
+{
+  return (a == sip_x_fs_core_uuid_class && b == sip_server_class) ||
+    (a == sip_server_class && b == sip_x_fs_core_uuid_class);
+}
+
 int test_sip_msg_class(msg_mclass_t const *mc)
 {
   int i, j, N;
@@ -954,6 +967,8 @@ int test_sip_msg_class(msg_mclass_t const *mc)
       continue;
     for (j = i + 1; j < N; j++) {
       if (!mc->mc_hash[j].hr_class)
+	continue;
+      if (is_x_fs_core_uuid_pair(hc, mc->mc_hash[j].hr_class))
 	continue;
       if (hc->hc_hash == mc->mc_hash[j].hr_class->hc_hash) {
 	fprintf(stderr, "\t%s and %s have same hash\n",
@@ -974,6 +989,9 @@ int test_sip_msg_class(msg_mclass_t const *mc)
     /* Short form */
     if (hc->hc_short[0])
       TEST_P(mc->mc_short[hc->hc_short[0] - 'a'].hr_class, hc);
+
+    if (hc == sip_x_fs_core_uuid_class)
+      continue;			/* Not found by name, see above */
 
     /* Long form */
     j = msg_header_name_hash(hc->hc_name, NULL);
@@ -1008,6 +1026,57 @@ msg_t *read_message(int flags, char const buffer[])
   msg_extract(msg);
 
   return msg;
+}
+
+/* mod_sofia reads a received X-FS-Core-UUID among the unknown headers, and
+ * sends its own with SIPTAG_X_FS_CORE_UUID_STR(): see test_sip_msg_class() */
+static int test_x_fs_core_uuid(void)
+{
+  msg_t *msg;
+  sip_t *sip;
+  sip_unknown_t *un;
+  int found = 0;
+
+  BEGIN();
+
+  msg = read_message(MSG_DO_EXTRACT_COPY,
+    "INVITE sip:a@example.com SIP/2.0\r\n"
+    "Via: SIP/2.0/UDP 192.0.2.1;branch=z9hG4bK.x-fs-core-uuid\r\n"
+    "From: <sip:a@example.com>;tag=1\r\n"
+    "To: <sip:b@example.com>\r\n"
+    "Call-ID: x-fs-core-uuid@192.0.2.1\r\n"
+    "CSeq: 1 INVITE\r\n"
+    "X-FS-Core-UUID: 11111111-2222-3333-4444-555555555555\r\n"
+    "Server: torture\r\n"
+    "Content-Length: 0\r\n"
+    "\r\n");
+  TEST_1(msg);
+  TEST_1(sip = sip_object(msg));
+  TEST_1(!sip->sip_error);
+  TEST_P(sip->sip_x_fs_core_uuid, NULL);
+  TEST_1(sip->sip_server);
+  TEST_S(sip->sip_server->g_string, "torture");
+  for (un = sip->sip_unknown; un; un = un->un_next) {
+    if (su_casematch(un->un_name, "X-FS-Core-UUID")) {
+      TEST_S(un->un_value, "11111111-2222-3333-4444-555555555555");
+      found++;
+    }
+  }
+  TEST(found, 1);
+  msg_destroy(msg);
+
+  TEST_1(msg = msg_create(test_mclass, 0));
+  TEST_1(sip = sip_object(msg));
+  TEST(sip_add_tl(msg, sip,
+		  SIPTAG_X_FS_CORE_UUID_STR("11111111-2222-3333-4444-555555555555"),
+		  TAG_END()), 0);
+  TEST_1(sip->sip_x_fs_core_uuid);
+  TEST_S(sip->sip_x_fs_core_uuid->g_common->h_class->hc_name, "X-FS-Core-UUID");
+  TEST_S(sip->sip_x_fs_core_uuid->g_string,
+	 "11111111-2222-3333-4444-555555555555");
+  msg_destroy(msg);
+
+  END();
 }
 
 static int test_encoding(void)
@@ -3700,6 +3769,7 @@ int main(int argc, char *argv[])
   retval |= test_methods(); fflush(stdout);
   retval |= test_basic(); fflush(stdout);
   retval |= test_sip_msg_class(test_mclass); fflush(stdout);
+  retval |= test_x_fs_core_uuid(); fflush(stdout);
   retval |= test_encoding(); fflush(stdout);
   retval |= test_events(); fflush(stdout);
   retval |= test_reason(); fflush(stdout);

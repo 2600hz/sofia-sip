@@ -83,6 +83,11 @@ int test_msg_class(msg_mclass_t const *mc)
     if (hc->hc_short[0])
       assert(mc->mc_short[hc->hc_short[0] - 'a'].hr_class == hc);
 
+    /* X-FS-Core-UUID has Server's hash and is not found by name, on
+       purpose: see test_sip_msg_class() in torture_sip.c */
+    if (hc == sip_x_fs_core_uuid_class)
+      continue;
+
     /* Long form */
     for (j = MC_HASH(hc->hc_name, N); j != i; j = (j + 1) % N)
       assert(mc->mc_hash[j].hr_class);
