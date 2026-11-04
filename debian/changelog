@@ -1,3 +1,21 @@
+sofia-sip (2.13.19-1) unstable; urgency=medium
+
+  * upstream release 1.13.19
+
+ -- 2600Hz <engineering@2600hz.com>  Wed, 04 Nov 2026 12:54:01 +0000
+
+sofia-sip (1.14.2-1) unstable; urgency=medium
+
+  * Add X-FS-Core-UUID
+
+ -- 2600Hz <engineering@2600hz.com>  Wed, 9 Sep 2020 23:58:37 +0200
+
+sofia-sip (1.14.1-1) unstable; urgency=medium
+
+  * Add queue monitoring.
+
+ -- 2600Hz <engineering@2600hz.com>  Wed, 9 Sep 2020 23:58:37 +0200
+
 sofia-sip (1.13.19-0) unstable; urgency=medium
 
   * New Release.
