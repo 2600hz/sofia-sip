@@ -1456,7 +1456,6 @@ int tls_handshake(tport_t *self)
                            self->tp_socket, self->tp_events);
         return 0;
 
-#ifdef SSL_ERROR_WANT_CLIENT_HELLO_CB
       case SSL_ERROR_WANT_CLIENT_HELLO_CB:
         /* The client asked for a server name whose certificate the
            application is looking up (tport_sni.c): wait for the answer,
@@ -1465,7 +1464,6 @@ int tls_handshake(tport_t *self)
         su_root_eventmask(mr->mr_root, self->tp_index,
                           self->tp_socket, self->tp_events);
         return 0;
-#endif
 
       case SSL_ERROR_NONE:
         /* TLS Handshake complete */

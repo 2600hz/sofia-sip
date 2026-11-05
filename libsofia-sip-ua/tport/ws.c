@@ -659,14 +659,12 @@ int establish_logical_layer(wsh_t *wsh)
 
 			if (code < 0) {
 				int ssl_err = SSL_get_error(wsh->ssl, code);
-#ifdef SSL_ERROR_WANT_CLIENT_HELLO_CB
 				if (ssl_err == SSL_ERROR_WANT_CLIENT_HELLO_CB) {
 					/* The certificate for the server name the client
 					   asked for is being looked up: the owner calls
 					   again when it is known */
 					return -2;
 				}
-#endif
 				if (!SSL_WANT_READ_WRITE(ssl_err)) {
 					wss_error(wsh, ssl_err, "establish_logical_layer: SSL_accept");
 					return -1;

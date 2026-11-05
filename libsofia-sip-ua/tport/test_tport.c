@@ -2161,7 +2161,7 @@ static int wss_reload_test(tp_test_t *tt)
   END();
 }
 
-#if HAVE_TLS && HAVE_SOFIA_NTH && defined(SSL_CLIENT_HELLO_SUCCESS)
+#if HAVE_TLS && HAVE_SOFIA_NTH
 /** PEM text with a self-signed certificate for @a cn, with the
  * subjectAltName @a san if any, and its key */
 static char *sni_test_pem(tp_test_t *tt, char const *cn, char const *san)
@@ -2314,7 +2314,7 @@ static int tls_sni_test(tp_test_t *tt)
 {
   BEGIN();
 
-#if HAVE_TLS && HAVE_SOFIA_NTH && defined(SSL_CLIENT_HELLO_SUCCESS)
+#if HAVE_TLS && HAVE_SOFIA_NTH
   /* Bound one by one: they would share a port otherwise */
   tp_name_t tls_name[1] = {{ "tls", "*", "127.0.0.1", "*", NULL, "server" }};
   tp_name_t wss_name[1] = {{ "wss", "*", "127.0.0.1", "*", NULL, "server" }};

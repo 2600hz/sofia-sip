@@ -65,13 +65,6 @@
 static char const __func__[] = "tport_sni";
 #endif
 
-/* OpenSSL 1.1.1 and later can suspend a handshake in the client hello */
-#ifdef SSL_CLIENT_HELLO_SUCCESS
-#define TPORT_SNI 1
-#else
-#define TPORT_SNI 0
-#endif
-
 /** How long a handshake waits for the application by default (ms) */
 #define TPORT_SNI_TIMEOUT 2000
 /** How long a name without a certificate is not asked for again (ms) */
@@ -118,8 +111,6 @@ struct tport_sni_s {
   tport_sni_wait_t *sni_waits;
   tport_sni_wait_t *sni_resuming;	/**< Being resumed now */
 };
-
-#if TPORT_SNI
 
 static void tport_sni_arm(tport_sni_t *sni, int now);
 
@@ -463,15 +454,11 @@ static int tport_sni_client_hello(SSL *ssl, int *alert, void *arg)
   return SSL_CLIENT_HELLO_RETRY;
 }
 
-#endif /* TPORT_SNI */
-
 /** Let a server context of @a mr choose its certificate by server name */
 void tport_sni_install(SSL_CTX *ctx, tport_master_t *mr)
 {
-#if TPORT_SNI
   if (ctx && mr)
     SSL_CTX_set_client_hello_cb(ctx, tport_sni_client_hello, mr);
-#endif
 }
 
 /** A tport goes away: it waits for nothing any more */
@@ -540,14 +527,13 @@ void tport_sni_destroy(tport_master_t *mr)
  * @param timeout   milliseconds to wait for an answer (0 for 2000)
  *
  * @retval 0 when successful
- * @retval -1 upon an error (OpenSSL without client hello callbacks)
+ * @retval -1 upon an error
  *
  * @sa tport_sni_add(), tport_sni_none(), tport_sni_remove()
  */
 int tport_sni_bind(tport_t *self, tport_sni_f *callback, void *magic,
 		   unsigned timeout)
 {
-#if TPORT_SNI
   tport_sni_t *sni = tport_sni_get(self);
 
   if (!sni)
@@ -567,11 +553,6 @@ int tport_sni_bind(tport_t *self, tport_sni_f *callback, void *magic,
   }
 
   return 0;
-#else
-  (void)self, (void)callback, (void)magic, (void)timeout;
-  errno = ENOSYS;
-  return -1;
-#endif
 }
 
 /** Serve a certificate for every server name it is for.
@@ -594,7 +575,6 @@ int tport_sni_bind(tport_t *self, tport_sni_f *callback, void *magic,
  */
 int tport_sni_add(tport_t *self, char const *pem, size_t len)
 {
-#if TPORT_SNI
   tport_sni_t *sni = tport_sni_get(self);
   BIO *bio = NULL;
   X509 *leaf = NULL, *x;
@@ -701,11 +681,6 @@ int tport_sni_add(tport_t *self, char const *pem, size_t len)
     errno = EINVAL;
 
   return retval;
-#else
-  (void)self, (void)pem, (void)len;
-  errno = ENOSYS;
-  return -1;
-#endif
 }
 
 /** Answer a request for @a name: there is no certificate for it.
@@ -720,7 +695,6 @@ int tport_sni_add(tport_t *self, char const *pem, size_t len)
  */
 int tport_sni_none(tport_t *self, char const *name)
 {
-#if TPORT_SNI
   tport_sni_t *sni = tport_sni_get(self);
   char lower[TPORT_SNI_NAME_MAX + 1];
 
@@ -738,11 +712,6 @@ int tport_sni_none(tport_t *self, char const *name)
   tport_sni_arm(sni, 1);
 
   return 0;
-#else
-  (void)self, (void)name;
-  errno = ENOSYS;
-  return -1;
-#endif
 }
 
 /** Stop serving a server name with a certificate of its own.
@@ -757,7 +726,6 @@ int tport_sni_none(tport_t *self, char const *name)
  */
 int tport_sni_remove(tport_t *self, char const *name)
 {
-#if TPORT_SNI
   tport_master_t *mr = self ? self->tp_master : NULL;
   tport_sni_t *sni = mr ? mr->mr_sni : NULL;
   tport_sni_cert_t *c, **cc;
@@ -790,11 +758,6 @@ int tport_sni_remove(tport_t *self, char const *name)
   }
 
   return n;
-#else
-  (void)self, (void)name;
-  errno = ENOSYS;
-  return -1;
-#endif
 }
 
 /** Is a server name served with a certificate of its own?
@@ -808,7 +771,6 @@ int tport_sni_remove(tport_t *self, char const *name)
  */
 int tport_sni_served(tport_t const *self, char const *name)
 {
-#if TPORT_SNI
   tport_master_t const *mr = self ? self->tp_master : NULL;
   char lower[TPORT_SNI_NAME_MAX + 1];
 
@@ -819,9 +781,4 @@ int tport_sni_served(tport_t const *self, char const *name)
   }
 
   return mr->mr_sni && tport_sni_find(mr->mr_sni, lower) ? 1 : 0;
-#else
-  (void)self, (void)name;
-  errno = ENOSYS;
-  return -1;
-#endif
 }

@@ -292,9 +292,6 @@ TPORT_DLL int tport_reload_tls(tport_t *self, char const *cert_dir);
 /** Reload the certificates of all TLS and WSS primaries from their files. */
 TPORT_DLL int tport_reload_tls_files(tport_t *self);
 
-/** Defined when the tport_sni functions below are there. */
-#define TPORT_SNI_API 1
-
 /** Called for a TLS server name (SNI) with no certificate of its own.
  * @sa tport_sni_bind() */
 typedef void tport_sni_f(void *magic, tport_t *master, char const *name);
