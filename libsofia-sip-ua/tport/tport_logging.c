@@ -129,6 +129,17 @@ void tport_capt_callback_set(tport_capt_callback_f *callback, void *arg)
   tport_capt_cb_arg = arg;
 }
 
+/* The same, for the consumer that gets the parsed message too, set via
+   tport_capt_sip_callback_set. */
+static tport_capt_sip_callback_f *tport_capt_sip_cb = NULL;
+static void *tport_capt_sip_cb_arg = NULL;
+
+void tport_capt_sip_callback_set(tport_capt_sip_callback_f *callback, void *arg)
+{
+  tport_capt_sip_cb = callback;
+  tport_capt_sip_cb_arg = arg;
+}
+
 /** Initialize logging. */
 int tport_open_log(tport_master_t *mr, tagi_t *tags)
 {
@@ -190,7 +201,8 @@ int tport_open_log(tport_master_t *mr, tagi_t *tags)
               return n;
 
         /* "callback" capture mode: no UDP socket; tport_capt_msg hands the
-           serialized HEP3 to the callback registered via tport_capt_callback_set.
+           serialized HEP3 to the callbacks registered via tport_capt_callback_set
+           and tport_capt_sip_callback_set.
            Accepts the same ;-separated params as the udp form, so the capture id
            reaches the HEP3 envelope, e.g. "callback;hep=3;capture_id=10023". */
         if (strncmp(captname, "callback", 8) == 0
@@ -553,12 +565,16 @@ void tport_capt_msg(tport_t const *self, msg_t *msg, size_t n,
    }
 
    if(buflen > 0) {
-            if (mr->mr_capt_callback && tport_capt_cb) {
-                     /* callback mode: hand the serialized HEP3 + SIP Call-ID to the
-                        registered consumer (no UDP send) */
+            if (mr->mr_capt_callback && (tport_capt_cb || tport_capt_sip_cb)) {
+                     /* callback mode: hand the serialized HEP3 + SIP Call-ID, or the
+                        parsed message, to the registered consumers (no UDP send) */
                      sip_t *sip = sip_object(msg);
-                     char const *call_id = (sip && sip->sip_call_id) ? sip->sip_call_id->i_id : NULL;
-                     tport_capt_cb(tport_capt_cb_arg, buffer, buflen, call_id, what);
+                     if (tport_capt_cb) {
+                              char const *call_id = (sip && sip->sip_call_id) ? sip->sip_call_id->i_id : NULL;
+                              tport_capt_cb(tport_capt_cb_arg, buffer, buflen, call_id, what);
+                     }
+                     if (tport_capt_sip_cb)
+                              tport_capt_sip_cb(tport_capt_sip_cb_arg, buffer, buflen, sip, what);
             } else if (mr->mr_capt_sock) {
                      /* check if we have error i.e. capture server is down */
                      if (su_soerror(mr->mr_capt_sock)) {
@@ -577,6 +593,39 @@ done:
    return;
 }
 
+/** The address a transport advertises, for the capture: its primary's
+ * canonical name (the host of the URL it was bound with, which is the
+ * external address when maddr is the local one, and the local one
+ * otherwise), when that is an IP address of the family of its socket. */
+static int tport_capt_canon(tport_t const *self, su_sockaddr_t const *su_self,
+                            su_sockaddr_t *canon)
+{
+  char const *name = self->tp_pri->pri_primary->tp_canon;
+  char host[SU_ADDRSIZE];
+  size_t len;
+
+  if (!name)
+    return 0;
+
+  len = strlen(name);
+  if (len >= 2 && name[0] == '[' && name[len - 1] == ']')
+    name++, len -= 2;
+  if (len == 0 || len >= sizeof host)
+    return 0;
+  memcpy(host, name, len);
+  host[len] = '\0';
+
+  memset(canon, 0, sizeof *canon);
+  canon->su_family = su_self->su_family;
+  if (su_self->su_family == AF_INET)
+    return su_inet_pton(AF_INET, host, &canon->su_sin.sin_addr) == 1;
+#if SU_HAVE_IN6
+  if (su_self->su_family == AF_INET6)
+    return su_inet_pton(AF_INET6, host, &canon->su_sin6.sin6_addr) == 1;
+#endif
+  return 0;
+}
+
 /** Capture the data from the iovec */
 int tport_capt_msg_hepv2 (tport_t const *self, msg_t *msg, size_t n, 
                     su_iovec_t const iov[], size_t iovused, char const *what, char **buffer)
@@ -584,6 +633,7 @@ int tport_capt_msg_hepv2 (tport_t const *self, msg_t *msg, size_t n,
 
    int buflen = 0;
    su_sockaddr_t const *su, *su_self, *su_self_ext;
+   su_sockaddr_t canon[1];
    struct hep_hdr hep_header;
    struct hep_timehdr hep_time = {0};    
    su_time_t now;
@@ -609,6 +659,9 @@ int tport_capt_msg_hepv2 (tport_t const *self, msg_t *msg, size_t n,
    if (mr->mr_capt_src_addr) {
      /* override SRC address with configuration */
      su_self_ext = (void *)mr->mr_capt_src_addr->ai_addr;
+   } else if (tport_capt_canon(self, su_self, canon)) {
+     /* the address the transport advertises */
+     su_self_ext = canon;
    } else {
      /* use the SRC address from the socket */
      su_self_ext = su_self;
@@ -734,6 +787,7 @@ int tport_capt_msg_hepv3 (tport_t const *self, msg_t *msg, size_t n,
 {
 
    su_sockaddr_t const *su, *su_self, *su_self_ext;
+   su_sockaddr_t canon[1];
    struct hep_generic *hg=NULL;
    unsigned int buflen=0, iplen=0,tlen=0, payload_len = 0;
    su_time_t now;
@@ -758,6 +812,9 @@ int tport_capt_msg_hepv3 (tport_t const *self, msg_t *msg, size_t n,
    if (mr->mr_capt_src_addr) {
      /* override SRC address with configuration */
      su_self_ext = (void *)mr->mr_capt_src_addr->ai_addr;
+   } else if (tport_capt_canon(self, su_self, canon)) {
+     /* the address the transport advertises */
+     su_self_ext = canon;
    } else {
      /* use the SRC address from the socket */
      su_self_ext = su_self;

@@ -194,6 +194,19 @@ typedef void (tport_capt_callback_f)(void *arg, void const *hep3, int len,
 /** Register a global HEP capture callback (used when capture is in "callback" mode). */
 TPORT_DLL void tport_capt_callback_set(tport_capt_callback_f *callback, void *arg);
 
+struct sip_s;
+
+/** HEP capture callback with the message (callback capture mode): the
+ * serialized HEP packet and the parsed SIP message (NULL for a message that
+ * is not SIP), which live only during the call. */
+typedef void (tport_capt_sip_callback_f)(void *arg, void const *hep3, int len,
+                                         struct sip_s const *sip, char const *what);
+
+/** Register a global HEP capture callback that gets the parsed message too
+ * (used when capture is in "callback" mode, besides the one registered with
+ * tport_capt_callback_set()). */
+TPORT_DLL void tport_capt_sip_callback_set(tport_capt_sip_callback_f *callback, void *arg);
+
 /** Destroy transport(s). */
 TPORT_DLL void tport_destroy(tport_t *tport);
 

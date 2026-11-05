@@ -8344,6 +8344,11 @@ nta_outgoing_t *outgoing_create(nta_agent_t *agent,
 			     (url_string_t *)sip->sip_request->rq_url);
     if (invalid >= 0) {
       explicit_transport = invalid > 0;
+      /* Not a user agent: a transport given to a request without a route
+	 gives its protocol too, as it does with a route */
+      if (override_tport && !agent->sa_is_a_uas &&
+	  strcmp(orq->orq_tpn->tpn_proto, "*") == 0)
+	orq->orq_tpn->tpn_proto = tport_name(override_tport)->tpn_proto;
       resolved = tport_name_is_resolved(orq->orq_tpn);
       msg_fragment_clear(sip->sip_request->rq_common);
     }
