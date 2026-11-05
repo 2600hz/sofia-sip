@@ -207,6 +207,20 @@ typedef void (tport_capt_sip_callback_f)(void *arg, void const *hep3, int len,
  * tport_capt_callback_set()). */
 TPORT_DLL void tport_capt_sip_callback_set(tport_capt_sip_callback_f *callback, void *arg);
 
+/** Filter of the messages of a primary transport and its connections.
+ *
+ * It may change @a msg in place: one to send (@a sending true) before it
+ * is encoded, so that the message log and the capture show the result; one
+ * received (@a sending false) after it is parsed, logged and captured,
+ * before the stack gets it. A message sent again (a retransmission) passes
+ * the filter again.
+ */
+typedef void (tport_msg_filter_f)(void *arg, tport_t *tp, msg_t *msg, int sending);
+
+/** Set the filter of the messages of a transport's primary transport and its
+ * connections (NULL: none). */
+TPORT_DLL int tport_set_msg_filter(tport_t *tp, tport_msg_filter_f *filter, void *arg);
+
 /** Destroy transport(s). */
 TPORT_DLL void tport_destroy(tport_t *tport);
 

@@ -1021,6 +1021,81 @@ void server_closed_callback(tp_stack_t *tt, tp_client_t *client,
   }
 }
 
+/* The filters of msg_filter_test: the client's changes "Foo: faa" into
+ * "Foo: sent" before it goes out, the server's "Foo: sent" into
+ * "Foo: received" before the stack gets it. */
+static int filtered_sending, filtered_received;
+
+static void foo_filter(void *arg, tport_t *tp, msg_t *msg, int sending)
+{
+  msg_test_t *tst = msg_test_public(msg);
+  msg_unknown_t *u;
+  char const *from = sending ? "faa" : "sent";
+  char const *to = sending ? "Foo: sent" : "Foo: received";
+
+  if (!tst)
+    return;
+
+  for (u = tst->msg_unknown; u; u = u->un_next) {
+    if (su_casematch(u->un_name, "Foo") && su_strmatch(u->un_value, from)) {
+      msg_unknown_t *v = msg_unknown_make(msg_home(msg), to);
+      if (v && msg_header_replace(msg, (void *)tst, (void *)u, (void *)v) == 0)
+	(*(sending ? &filtered_sending : &filtered_received))++;
+      return;
+    }
+  }
+}
+
+static int msg_filter_test(tp_test_t *tt)
+{
+  tport_t *client, *server, *tp;
+  msg_t *msg;
+  msg_test_t *tst;
+  su_home_t *home;
+  msg_unknown_t *u;
+  msg_payload_t *pl;
+
+  BEGIN();
+
+  TEST_1(client = tport_by_protocol(tt->tt_tports, "udp"));
+  TEST_1(server = tport_by_protocol(tt->tt_srv_tports, "udp"));
+  TEST(tport_set_msg_filter(client, foo_filter, NULL), 0);
+  TEST(tport_set_msg_filter(server, foo_filter, NULL), 0);
+  TEST(tport_set_msg_filter(tt->tt_tports, foo_filter, NULL), -1);
+
+  TEST_1(msg = msg_create(tt->tt_mclass, 0));
+  TEST_1(tst = msg_test_public(msg));
+  TEST_1(home = msg_home(msg));
+  TEST(msg_header_insert(msg, (void *)tst, (void *)msg_request_make(home, "DO im:foo@faa " TPORT_TEST_VERSION)), 0);
+  TEST(msg_header_insert(msg, (void *)tst, (void *)msg_unknown_make(home, "Foo: faa")), 0);
+  TEST_1(pl = msg_payload_make(home, payload));
+  TEST(msg_header_insert(msg, (void *)tst, (void *)pl), 0);
+  TEST(msg_header_insert(msg, (void *)tst, (void *)msg_content_length_format(home, MOD_ZU, (size_t)pl->pl_len)), 0);
+  TEST(msg_header_insert(msg, (void *)tst, (void *)msg_content_md5_make(home, "R6nitdrtJFpxYzrPaSXfrA==")), 0);
+  TEST(msg_header_insert(msg, (void *)tst, (void *)msg_separator_create(home)), 0);
+  TEST(msg_serialize(msg, (void *)tst), 0);
+
+  filtered_sending = filtered_received = 0;
+  TEST_1(tp = tport_tsend(tt->tt_tports, msg, tt->tt_udp_name, TAG_END()));
+  TEST(tport_test_run(tt, 5), 1);
+  msg_destroy(msg);
+
+  TEST(filtered_sending, 1);
+  TEST(filtered_received, 1);
+  TEST_1(msg = tt->tt_rmsg); tt->tt_rmsg = NULL;
+  TEST_1(tst = msg_test_public(msg));
+  for (u = tst->msg_unknown; u && !su_casematch(u->un_name, "Foo"); u = u->un_next)
+    ;
+  TEST_1(u);
+  TEST_S(u->un_value, "received");
+  msg_destroy(msg);
+
+  TEST(tport_set_msg_filter(client, NULL, NULL), 0);
+  TEST(tport_set_msg_filter(server, NULL, NULL), 0);
+
+  END();
+}
+
 void client_closed_callback(tp_stack_t *tt, tp_client_t *client,
 			    tport_t *tp, msg_t *msg, int error)
 {
@@ -2815,6 +2890,7 @@ int main(int argc, char *argv[])
     retval |= sigcomp_test(tt); fflush(stdout);
     retval |= sctp_test(tt); fflush(stdout);
     retval |= udp_test(tt); fflush(stdout);
+    retval |= msg_filter_test(tt); fflush(stdout);
     retval |= tcp_test(tt); fflush(stdout);
     retval |= test_incomplete(tt); fflush(stdout);
     retval |= reuse_test(tt); fflush(stdout);

@@ -3359,6 +3359,11 @@ void tport_deliver(tport_t *self,
 	      (void *)msg, (size_t)msg_size(msg),
 	      TPN_ARGS(d->d_from), (void *)next));
 
+  /* The filter sees the message after the log and the capture, which show
+   * it as it was received */
+  if (!error && self->tp_pri->pri_msg_filter)
+    self->tp_pri->pri_msg_filter(self->tp_pri->pri_msg_filter_arg, self, msg, 0);
+
   ref = tport_incref(self);
 
   if (self->tp_pri->pri_vtable->vtp_deliver) {
@@ -3764,6 +3769,10 @@ int tport_prepare_and_send(tport_t *self, msg_t *msg,
 			   unsigned mtu)
 {
   int retval;
+
+  /* The filter changes the message before it is encoded */
+  if (self->tp_pri->pri_msg_filter)
+    self->tp_pri->pri_msg_filter(self->tp_pri->pri_msg_filter_arg, self, msg, 1);
 
   /* Prepare message for sending - i.e., encode it */
   if (msg_prepare(msg) < 0) {
@@ -4217,6 +4226,10 @@ int tport_tqsend(tport_t *self, msg_t *msg, msg_t *next,
     msg_set_errno(next, ENOBUFS);
     return -1;
   }
+
+  /* The filter changes the message before it is encoded */
+  if (self->tp_pri->pri_msg_filter)
+    self->tp_pri->pri_msg_filter(self->tp_pri->pri_msg_filter_arg, self, msg, 1);
 
   /* Prepare message for sending - i.e., encode it */
   if (msg_prepare(msg) < 0) {
@@ -4701,6 +4714,28 @@ tport_pending_errmsg(tport_t *self, msg_t *msg, int error)
 void tport_set_magic(tport_t *self, tp_magic_t *magic)
 {
   self->tp_magic = magic;
+}
+
+/** Set the filter of the messages of a transport's primary transport and
+ * its connections (NULL: none).
+ *
+ * @sa tport_msg_filter_f
+ *
+ * @retval 0 when successful
+ * @retval -1 upon an error (no primary transport)
+ */
+int tport_set_msg_filter(tport_t *self, tport_msg_filter_f *filter, void *arg)
+{
+  tport_primary_t *pri;
+
+  if (self == NULL || tport_is_master(self))
+    return su_seterrno(EINVAL);
+
+  pri = self->tp_pri;
+  pri->pri_msg_filter = filter;
+  pri->pri_msg_filter_arg = filter ? arg : NULL;
+
+  return 0;
 }
 
 /** Get transport magic. */

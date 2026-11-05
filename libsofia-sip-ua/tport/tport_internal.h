@@ -280,6 +280,9 @@ struct tport_primary {
   void               *pri_stun_handle;
 
   tport_params_t      pri_params[1];      /**< Transport parameters */
+
+  tport_msg_filter_f *pri_msg_filter;     /**< Filter of the messages */
+  void               *pri_msg_filter_arg; /**< Its argument */
 };
 
 /** @internal Master structure */
