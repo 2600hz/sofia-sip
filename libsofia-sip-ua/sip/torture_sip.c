@@ -387,6 +387,34 @@ int test_methods(void)
   }
 
   {
+    /* Unknown methods are unknown, also when they are shorter than the
+       last known method tried for their first letter */
+    static char const * const unknown[] = {
+      "PING", "PONG", "POST", "PUT", "INV", "BY", "PRAC", "REG", "NOTIF",
+      "SERVICE", "A", "FOO", NULL
+    };
+    char buf[32], *s;
+    char const *result;
+
+    for (i = 0; unknown[i]; i++) {
+      strcpy(buf, unknown[i]);
+      s = buf, result = NULL;
+      TEST(sip_method_d(&s, &result), sip_method_unknown);
+      TEST_S(result, unknown[i]);
+      TEST_P(s, buf + strlen(buf));
+      TEST(sip_method_code(unknown[i]), sip_method_unknown);
+    }
+
+    for (i = 1; sip_method_names[i]; i++) {
+      strcpy(buf, sip_method_names[i]);
+      s = buf, result = NULL;
+      TEST(sip_method_d(&s, &result), i);
+      TEST_S(result, sip_method_names[i]);
+      TEST_P(s, buf + strlen(buf));
+    }
+  }
+
+  {
     char version[] = "protocol /  version  ";
     char *end = version + strlen(version);
     char *s = version;
@@ -464,6 +492,12 @@ int test_basic(void)
 
     su_free(home, rq);
     su_free(home, rq1);
+
+    rq = sip_request_make(home, "PING sip:joe@example.com SIP/2.0");
+    TEST_1(rq);
+    TEST(rq->rq_method, sip_method_unknown);
+    TEST_S(rq->rq_method_name, "PING");
+    su_free(home, rq);
 
     TEST_1(!sip_request_create(home, sip_method_unknown, NULL,
 			       (void *)"sip:joe@example.com", NULL));

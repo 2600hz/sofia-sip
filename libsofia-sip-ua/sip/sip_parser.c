@@ -414,7 +414,10 @@ sip_method_t sip_method_d(char **ss, char const **return_name)
   int code = sip_method_unknown;
   size_t n = 0;
 
-#define MATCH(s, m) (strncmp(s, m, n = sizeof(m) - 1) == 0)
+  /* n is set only when a candidate matches. An unknown method shorter than
+     the last candidate tried for its first letter (PING after PUBLISH) must
+     be reported as unknown, not invalid, or the request line fails to parse */
+#define MATCH(s, m) (strncmp(s, m, sizeof(m) - 1) == 0 && (n = sizeof(m) - 1))
 
   switch (c) {
   case 'A': if (MATCH(s, "ACK")) code = sip_method_ack; break;
